@@ -22,8 +22,8 @@ describe("council seat", () => {
     expect(await onCouncilSeat(council, run)).toBe("vote");
     expect(run.mock.calls.map(([llm]) => llm)).toEqual([carbon.llm, deepseek.llm, deepseek.llm]);
     council.gateVoted = true;
-    expect(councilReceipt("sol-6.1-medium-subscription", council)).toBe(
-      "Robin council: sol-6.1-medium-subscription + deepseek-v4.1-flash-deploy (5 calls) · 0 split verdicts"
+    expect(councilReceipt("sol-6.2-medium-subscription", council)).toBe(
+      "Robin council: sol-6.2-medium-subscription + deepseek-v4.1-flash-deploy (5 calls) · 0 split verdicts"
       + " · SUBSTITUTED: gemini-4-carbon-medium-subscription hit its subscription limit;"
       + " deepseek-v4.1-flash-deploy used 40 input and 9 output tokens");
   });

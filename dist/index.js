@@ -1530,7 +1530,7 @@ const T3_PROVIDERS = {
     antigravity: "antigravity",
 };
 const SUBSCRIPTION_FAMILIES = {
-    "sol-6.1": { instance: "codex", model: "gpt-6.1-sol" },
+    "sol-6.2": { instance: "codex", model: "gpt-6.2-sol" },
     "luna-6": { instance: "codex", model: "gpt-6-luna" },
     "luna-6-personal": { instance: "codex-personal", model: "gpt-6-luna" },
     "opus-5-5": { instance: "claudeAgent", model: "claude-opus-5-5" },

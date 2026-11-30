@@ -29,7 +29,7 @@ const {values: args} = parseArgs({options: {
   base: {type: "string"},
   head: {type: "string"},
   out: {type: "string"},
-  model: {type: "string", default: "sol-6.1-medium-subscription"},
+  model: {type: "string", default: "sol-6.2-medium-subscription"},
   "council-model": {type: "string", default: ""},
   "council-fallback-model": {type: "string", default: ""},
   effort: {type: "string", default: "medium"},

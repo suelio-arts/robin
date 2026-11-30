@@ -35,7 +35,7 @@ function fakeDarma(meta: Record<string, unknown>, events?: object[]) {
 describe("LLMClient", () => {
   it.each([
     ["opus-5-5-low-subscription", "claude", "quota", "quota exhausted"],
-    ["sol-6.1-medium-subscription", "codex", "quota", "quota exhausted"],
+    ["sol-6.2-medium-subscription", "codex", "quota", "quota exhausted"],
     ["gemini-4-carbon-medium-subscription", "antigravity", "rate-limit", "rate limit reached"],
   ])("reports %s limits explicitly with no automatic retry", async (model, provider, kind, detail) => {
     mock.mockReset();
@@ -55,7 +55,7 @@ describe("LLMClient", () => {
     mock.mockImplementation((_file, _args, _options, callback: Callback) =>
       callback(new Error("Command failed: private prompt path"), "",
         "darma: codex run failed; logs in /private/run: timed out\n"));
-    const client = new LLMClient("rolly-agent", "", "sol-6.1-medium-subscription", undefined, 180000);
+    const client = new LLMClient("rolly-agent", "", "sol-6.2-medium-subscription", undefined, 180000);
     await expect(client.chatCompletion("system", "user")).rejects.toThrow(
       "Subscription model call timed out after 180 seconds.");
     expect(statusLine.failed("a".repeat(40), "Subscription model call timed out after 180 seconds.")).toContain("180 seconds. Comment `/robin` to retry.");
@@ -73,7 +73,7 @@ describe("LLMClient", () => {
   it.each([
     ["opus-5-5-low-subscription", "claudeAgent", "claude", "claude-opus-5-5", "low", claudeEvents,
       {inputTokens: 120, cachedInputTokens: 90, outputTokens: 5, reasoningOutputTokens: 0, durationMs: 1500}],
-    ["sol-6.1-medium-subscription", "codex", "codex", "gpt-6.1-sol", "medium", codexEvents,
+    ["sol-6.2-medium-subscription", "codex", "codex", "gpt-6.2-sol", "medium", codexEvents,
       {inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, durationMs: 1500}],
     ["luna-6-personal-high-subscription", "codex-personal", "codex", "gpt-6-luna", "high", codexEvents,
       {inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, durationMs: 1500}],
@@ -152,13 +152,13 @@ describe("LLMClient", () => {
 
 
   it("accepts only known subscription families at low, medium or high effort", () => {
-    for (const family of ["sol-6.1", "luna-6", "luna-6-personal", "opus-5-5", "sonnet-5-5", "gemini-4-carbon"]) {
+    for (const family of ["sol-6.2", "luna-6", "luna-6-personal", "opus-5-5", "sonnet-5-5", "gemini-4-carbon"]) {
       for (const effort of ["low", "medium", "high"]) {
         expect(() => new LLMClient("rolly-agent", "", `${family}-${effort}-subscription`)).not.toThrow();
       }
     }
     for (const model of ["opus-5-high-subscription", "luna-5-6-low-subscription", "sol-6-low-subscription",
-      "sol-6.1-xhigh-subscription", "gpt-6.1-sol"]) {
+      "sol-6.2-xhigh-subscription", "gpt-6.2-sol", "sol-6.1-medium-subscription"]) {
       expect(() => new LLMClient("rolly-agent", "", model)).toThrow("Unsupported Robin local agent");
     }
   });

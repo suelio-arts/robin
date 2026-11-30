@@ -280,12 +280,12 @@ offer it as a separate next step. Source: [skills/robin/SKILL.md](skills/robin/S
 | --- | --- | --- |
 | **OpenRouter (free)** | `https://openrouter.ai/api/v1` | `openrouter/free` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4o` |
-| Rolly subscription (trusted self-hosted runner only) | `rolly-agent` | `sol-6.1-low-subscription` |
+| Rolly subscription (trusted self-hosted runner only) | `rolly-agent` | `sol-6.2-low-subscription` |
 | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
 | Ollama (your server) | `http://YOUR_SERVER:11434/v1` | `llama3.2` |
 
 On the trusted Rolly runner, subscription seats are named
-`<family>-<low|medium|high>-subscription`, with family `sol-6.1` or `luna-6`
+`<family>-<low|medium|high>-subscription`, with family `sol-6.2` or `luna-6`
 (Codex), `opus-5-5` or `sonnet-5-5` (Claude), or `gemini-4-carbon`
 (Antigravity). Each call is one tool-free [`darma t3 run`](https://github.com/daydemir/darma-fleet#subscription-completions-for-automation-darma-t3-run)
 on that provider's T3 Code account (`~/.t3`). darma refuses API-key billing

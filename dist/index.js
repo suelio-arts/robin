@@ -1520,7 +1520,7 @@ const subscription_limit_1 = __nccwpck_require__(3478);
 const review_timing_1 = __nccwpck_require__(4220);
 /** `llm-base-url` value selecting the trusted self-hosted Rolly runner's local seats. */
 const LOCAL_AGENT_URL = "rolly-agent";
-const HOME = "/Users/rolly";
+const HOME = process.platform === "darwin" ? "/Users/rolly" : (0, os_1.homedir)();
 const DARMA = `${HOME}/.local/bin/darma`;
 /** darma's provenance provider name for each T3 instance. */
 const T3_PROVIDERS = {

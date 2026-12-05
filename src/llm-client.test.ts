@@ -2,6 +2,8 @@ import { execFile } from "child_process";
 import { existsSync } from "fs";
 import { mkdir, writeFile } from "fs/promises";
 import { dirname, join } from "path";
+import { homedir } from "os";
+const EXPECTED_HOME = process.platform === "darwin" ? "/Users/rolly" : homedir();
 
 jest.mock("child_process", () => ({ execFile: jest.fn() }));
 
@@ -86,11 +88,11 @@ describe("LLMClient", () => {
     expect(response).toEqual({content: "clean", model, callId: "call-1", provenance, ...(usage ? {usage} : {})});
     expect(mock).toHaveBeenCalledTimes(1);
     const [file, args, options] = mock.mock.calls[0];
-    expect(file).toBe("/Users/rolly/.local/bin/darma");
+    expect(file).toBe(`${EXPECTED_HOME}/.local/bin/darma`);
     const root = options.env.TMPDIR as string;
     expect(args).toEqual(["t3", "run", "--instance", instance, "--model", slug,
       "--effort", effort, "--prompt", join(root, "prompt.md"), "--workdir", join(root, "context"), "--timeout", expect.stringMatching(/^\d+$/)]);
-    expect(options.env).toEqual({HOME: "/Users/rolly", PATH: "/Users/rolly/.local/bin:/usr/bin:/bin", TMPDIR: root});
+    expect(options.env).toEqual({HOME: EXPECTED_HOME, PATH: `${EXPECTED_HOME}/.local/bin:/usr/bin:/bin`, TMPDIR: root});
     expect(dirname(runs[0])).toBe(root);
     expect(existsSync(root)).toBe(false);
     expect(client.getMetrics().calls).toBe(1);
@@ -122,7 +124,7 @@ describe("LLMClient", () => {
     expect(await client.chatCompletion("system", "untrusted PR evidence")).toEqual(result);
     expect(mock.mock.calls[0][0]).toBe("/usr/bin/python3");
     expect(mock.mock.calls[0][1][0]).toBe(join(__dirname, "../scripts", "deploy-completion.py"));
-    expect(mock.mock.calls[0][2].env).toEqual({HOME: "/Users/rolly", PATH: "/usr/bin:/bin"});
+    expect(mock.mock.calls[0][2].env).toEqual({HOME: EXPECTED_HOME, PATH: "/usr/bin:/bin"});
     expect(client.getMetrics()).toEqual(expect.objectContaining({calls: 1, inputTokens: 10, outputTokens: 3}));
     mock.mockImplementation((_file, _args, _options, callback: Callback) => callback(null, JSON.stringify({...result,
       provenance: {...result.provenance, auth: "subscription"}}), ""));

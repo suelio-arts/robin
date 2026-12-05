@@ -19,13 +19,13 @@ import {
 import * as core from "@actions/core";
 import { execFile } from "child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "fs/promises";
-import { tmpdir } from "os";
+import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { subscriptionLimitFromStderr } from "./subscription-limit";
 import { type CallSpan, currentStage } from "./review-timing";
 /** `llm-base-url` value selecting the trusted self-hosted Rolly runner's local seats. */
 const LOCAL_AGENT_URL = "rolly-agent";
-const HOME = "/Users/rolly";
+const HOME = process.platform === "darwin" ? "/Users/rolly" : homedir();
 const DARMA = `${HOME}/.local/bin/darma`;
 type T3Instance = "claudeAgent" | "codex" | "codex-personal" | "antigravity";
 /** darma's provenance provider name for each T3 instance. */

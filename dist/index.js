@@ -4333,7 +4333,7 @@ class SubscriptionLimitError extends Error {
 }
 exports.SubscriptionLimitError = SubscriptionLimitError;
 function subscriptionLimitFromStderr(stderr) {
-    const match = /^ROBIN_SUBSCRIPTION_LIMIT:(claude|codex|antigravity):(quota|rate-limit)$/m.exec(stderr);
+    const match = /^SUBSCRIPTION_LIMIT:(claude|codex|antigravity):(quota|rate-limit)$/m.exec(stderr);
     return match ? new SubscriptionLimitError(match[1], match[2]) : undefined;
 }
 //# sourceMappingURL=subscription-limit.js.map

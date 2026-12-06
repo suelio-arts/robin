@@ -8,6 +8,6 @@ export class SubscriptionLimitError extends Error {
 }
 
 export function subscriptionLimitFromStderr(stderr: string): SubscriptionLimitError | undefined {
-  const match = /^ROBIN_SUBSCRIPTION_LIMIT:(claude|codex|antigravity):(quota|rate-limit)$/m.exec(stderr);
+  const match = /^SUBSCRIPTION_LIMIT:(claude|codex|antigravity):(quota|rate-limit)$/m.exec(stderr);
   return match ? new SubscriptionLimitError(match[1], match[2] as "quota" | "rate-limit") : undefined;
 }

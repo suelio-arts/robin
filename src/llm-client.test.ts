@@ -42,7 +42,7 @@ describe("LLMClient", () => {
   ])("reports %s limits explicitly with no automatic retry", async (model, provider, kind, detail) => {
     mock.mockReset();
     mock.mockImplementation((_file, _args, _options, callback: Callback) =>
-      callback(new Error("failed"), "", `ROBIN_SUBSCRIPTION_LIMIT:${provider}:${kind}\n`));
+      callback(new Error("failed"), "", `SUBSCRIPTION_LIMIT:${provider}:${kind}\n`));
     const client = new LLMClient("rolly-agent", "", model);
     const result = client.chatCompletion("system", "user");
     await expect(result).rejects.toBeInstanceOf(SubscriptionLimitError);

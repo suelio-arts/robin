@@ -1467,6 +1467,582 @@ function formatPriorFindings(comments, robinReviewIds, resolvedCommentIds) {
 
 /***/ }),
 
+/***/ 6994:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.JevClient = exports.JevResponseError = exports.JevHttpError = exports.JEV_USD_PER_INPUT_TOKEN = exports.JEV_MODEL = exports.JEV_API_URL = void 0;
+exports.resolveJevApiKey = resolveJevApiKey;
+const fs_1 = __nccwpck_require__(9896);
+const os_1 = __nccwpck_require__(857);
+const path_1 = __nccwpck_require__(6928);
+exports.JEV_API_URL = "https://api.typesafe.ai/v1/systemone";
+exports.JEV_MODEL = "jev-1.13.0";
+exports.JEV_USD_PER_INPUT_TOKEN = 0.042 / 1_000_000;
+const DEFAULT_JEV_TIMEOUT_MS = 15_000;
+const DEFAULT_JEV_MAX_ATTEMPTS = 2;
+class JevHttpError extends Error {
+    status;
+    retryable;
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+        this.name = "JevHttpError";
+        this.retryable = status === 429 || status >= 500;
+    }
+}
+exports.JevHttpError = JevHttpError;
+class JevResponseError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "JevResponseError";
+    }
+}
+exports.JevResponseError = JevResponseError;
+/**
+ * Extracts only `TYPESAFE_API_KEY` from `~/.credentials/mix/env/backend.env` without
+ * mutating `process.env`. Only used on trusted self-hosted `rolly-agent` runners.
+ */
+function readRollyTypesafeKey() {
+    const home = process.platform === "darwin" ? "/Users/rolly" : (0, os_1.homedir)();
+    const envPath = (0, path_1.join)(home, ".credentials", "mix", "env", "backend.env");
+    try {
+        const text = (0, fs_1.readFileSync)(envPath, "utf8");
+        for (const rawLine of text.split("\n")) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith("#"))
+                continue;
+            const match = line.match(/^TYPESAFE_API_KEY\s*=\s*(.+)$/);
+            if (match) {
+                const value = match[1].trim().replace(/^["']|["']$/g, "");
+                if (value)
+                    return value;
+            }
+        }
+    }
+    catch {
+        return undefined;
+    }
+    return undefined;
+}
+function resolveJevApiKey(options) {
+    const direct = options.inputKey?.trim();
+    if (direct)
+        return direct;
+    const fromEnv = process.env.TYPESAFE_API_KEY?.trim();
+    if (fromEnv)
+        return fromEnv;
+    if (options.allowRollyEnv)
+        return readRollyTypesafeKey();
+    return undefined;
+}
+function validateAnswers(questions, rawAnswers) {
+    if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)) {
+        throw new JevResponseError("Jev response missing answers object");
+    }
+    const src = rawAnswers;
+    const validated = {};
+    for (const [qId, spec] of Object.entries(questions)) {
+        const raw = src[qId];
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+            throw new JevResponseError(`Jev response missing answer for '${qId}'`);
+        }
+        const obj = raw;
+        if (spec.type === "choice") {
+            if (typeof obj.choice !== "string" || !Object.prototype.hasOwnProperty.call(spec.criteria, obj.choice)) {
+                throw new JevResponseError(`Jev choice answer '${qId}' outside declared criteria`);
+            }
+            if (!obj.probabilities || typeof obj.probabilities !== "object" || Array.isArray(obj.probabilities)) {
+                throw new JevResponseError(`Jev choice answer '${qId}' missing probabilities`);
+            }
+            const rawProbs = obj.probabilities;
+            const probabilities = {};
+            for (const key of Object.keys(spec.criteria)) {
+                const p = rawProbs[key];
+                if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 1) {
+                    throw new JevResponseError(`Jev choice answer '${qId}' missing valid probability for '${key}'`);
+                }
+                probabilities[key] = p;
+            }
+            validated[qId] = {
+                choice: obj.choice,
+                probabilities,
+                ...(typeof obj.confidence === "number" && Number.isFinite(obj.confidence) ? { confidence: obj.confidence } : {}),
+            };
+        }
+        else {
+            const maxScore = Math.max(0, spec.criteria.length - 1);
+            if (typeof obj.score !== "number" || !Number.isFinite(obj.score) || obj.score < 0 || obj.score > maxScore) {
+                throw new JevResponseError(`Jev score answer '${qId}' outside 0..${maxScore}`);
+            }
+            validated[qId] = {
+                score: obj.score,
+                ...(typeof obj.confidence === "number" && Number.isFinite(obj.confidence) ? { confidence: obj.confidence } : {}),
+            };
+        }
+    }
+    return validated;
+}
+class JevClient {
+    apiKey;
+    timeoutMs;
+    maxAttempts;
+    fetchImpl;
+    stats = { calls: 0, inputTokens: 0, outputTokens: 0, usd: 0 };
+    constructor(options) {
+        if (!options.apiKey.trim()) {
+            throw new Error("JevClient requires a non-empty TYPESAFE_API_KEY");
+        }
+        this.apiKey = options.apiKey.trim();
+        this.timeoutMs = options.timeoutMs ?? DEFAULT_JEV_TIMEOUT_MS;
+        this.maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_JEV_MAX_ATTEMPTS);
+        this.fetchImpl = options.fetchImpl ?? fetch;
+    }
+    async ask(state, questions) {
+        const body = JSON.stringify({ model: exports.JEV_MODEL, state, questions });
+        let lastError;
+        for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+            const started = Date.now();
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+            let resp;
+            let raw;
+            try {
+                resp = await this.fetchImpl(exports.JEV_API_URL, {
+                    method: "POST",
+                    headers: {
+                        Authorization: `Bearer ${this.apiKey}`,
+                        "Content-Type": "application/json",
+                    },
+                    body,
+                    signal: controller.signal,
+                });
+                if (!resp.ok) {
+                    const text = await resp.text().catch(() => "");
+                    const err = new JevHttpError(resp.status, `Jev HTTP ${resp.status}: ${text.slice(0, 200)}`);
+                    lastError = err;
+                    if (err.retryable && attempt < this.maxAttempts) {
+                        await new Promise((r) => setTimeout(r, 500 * attempt));
+                        continue;
+                    }
+                    throw err;
+                }
+                raw = (await resp.json());
+            }
+            catch (err) {
+                if (err instanceof JevHttpError)
+                    throw err;
+                lastError = err;
+                if (attempt < this.maxAttempts) {
+                    await new Promise((r) => setTimeout(r, 500 * attempt));
+                    continue;
+                }
+                throw err;
+            }
+            finally {
+                clearTimeout(timer);
+            }
+            const inputTokens = typeof raw.usage?.input_tokens === "number" && Number.isFinite(raw.usage.input_tokens) && raw.usage.input_tokens >= 0
+                ? Math.round(raw.usage.input_tokens)
+                : 0;
+            const outputTokens = typeof raw.usage?.output_tokens === "number" && Number.isFinite(raw.usage.output_tokens) && raw.usage.output_tokens >= 0
+                ? Math.round(raw.usage.output_tokens)
+                : 0;
+            const usd = inputTokens * exports.JEV_USD_PER_INPUT_TOKEN;
+            const durationMs = Date.now() - started;
+            this.stats.calls += 1;
+            this.stats.inputTokens += inputTokens;
+            this.stats.outputTokens += outputTokens;
+            this.stats.usd += usd;
+            const answers = validateAnswers(questions, raw.answers);
+            return {
+                answers,
+                usage: { inputTokens, outputTokens, usd, durationMs },
+            };
+        }
+        throw lastError;
+    }
+}
+exports.JevClient = JevClient;
+//# sourceMappingURL=jev-client.js.map
+
+/***/ }),
+
+/***/ 8029:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.ROBIN_JEV_MODES = void 0;
+exports.parseRobinJevMode = parseRobinJevMode;
+exports.triagePieceWithJev = triagePieceWithJev;
+exports.triageFileChunkWithJev = triageFileChunkWithJev;
+exports.focusedHeadAroundDiff = focusedHeadAroundDiff;
+exports.verifyCandidateWithJev = verifyCandidateWithJev;
+exports.deduplicateApprovedWithJev = deduplicateApprovedWithJev;
+/**
+ * Chained Jev Stage-0 File Triage, Hybrid Precision Gate, and Semantic Dedup for Robin.
+ *
+ * Fail-closed guarantees:
+ * - Multi-file packed pieces (>64-file PRs) skip triage and always run full 2-pass high-effort review.
+ * - Single-file diffs > 10KB are never skipped (minimum 1 pass) so hunks past 10KB are never missed.
+ * - `.github/**` governance/CI files are never skipped.
+ * - Any transient Jev error during triage fails closed to 2 passes (high effort);
+ *   any transient Jev error during precision gate fails closed to `escalate` (frontier gate).
+ */
+const core = __importStar(__nccwpck_require__(7484));
+const diff_filter_1 = __nccwpck_require__(7561);
+exports.ROBIN_JEV_MODES = ["off", "gate", "full"];
+function parseRobinJevMode(raw) {
+    const value = (raw || "off").trim().toLowerCase();
+    if (exports.ROBIN_JEV_MODES.includes(value)) {
+        return value;
+    }
+    throw new Error(`Invalid jev-mode '${raw}'. Allowed values: ${exports.ROBIN_JEV_MODES.join(", ")}`);
+}
+const TRIAGE_STATE_MAX_CHARS = 10_000;
+const DEFAULT_DEDUP_MAX_PAIRS_PER_FILE = 15;
+async function triagePieceWithJev(jev, pieceDiff, mode = "balanced") {
+    const files = (0, diff_filter_1.splitDiffIntoFiles)(pieceDiff);
+    if (files.length !== 1) {
+        // Packed multi-file pieces (>64-file PRs) or headerless fragments always receive full 2-pass review.
+        return {
+            passes: 2,
+            effort: "high",
+            changeClass: "packed_multi_file",
+            risk: 4,
+            pAdversarial: 1,
+            pHiddenDefect: 1,
+            reason: files.length > 1 ? `packed-piece (${files.length} files)` : "unparsed-piece",
+            usages: [],
+        };
+    }
+    const [{ path: filePath, content }] = files;
+    try {
+        const decision = await triageFileChunkWithJev(jev, filePath, content, mode);
+        if (content.length > TRIAGE_STATE_MAX_CHARS && decision.passes === 0) {
+            return {
+                ...decision,
+                passes: 1,
+                effort: "low",
+                reason: `large-diff-floor (${content.length} chars > ${TRIAGE_STATE_MAX_CHARS})`,
+            };
+        }
+        return decision;
+    }
+    catch (error) {
+        core.warning(`Jev triage failed for ${filePath}; failing closed to full 2-pass review: ${error}`);
+        return {
+            passes: 2,
+            effort: "high",
+            changeClass: "triage_error_fallback",
+            risk: 4,
+            pAdversarial: 1,
+            pHiddenDefect: 1,
+            reason: "jev-triage-error",
+            usages: [],
+        };
+    }
+}
+async function triageFileChunkWithJev(jev, filePath, diffChunk, mode = "balanced") {
+    const usages = [];
+    const neverSkip = filePath.startsWith(".github/");
+    const state = `FILE PATH: ${filePath}\n\n=== FILE DIFF ===\n${diffChunk.slice(0, TRIAGE_STATE_MAX_CHARS)}`;
+    const s1 = await jev.ask(state, {
+        change_class: {
+            type: "choice",
+            criteria: {
+                generated_or_cosmetic: "Generated manifests/schemas/contracts (*.generated.*, openapi.json, CallableManifest, lockfiles), .env.example, Xcode project.pbxproj, deleted-only files, static assets, or pure formatting/comment edits.",
+                unit_test_or_internal_docs: "Unit test files (test_*.py, *.test.*, *Tests.swift), internal developer README/runbook markdown docs, or package metadata.",
+                compliance_or_ci_script: "CI/shell validation scripts (*.sh, .github/**), public legal/privacy/policy HTML pages, iOS PrivacyInfo.xcprivacy, Info.plist, or user-facing permission/localization strings (*.xcstrings).",
+                behavioral_code: "Application, backend, iOS, CLI, or runtime logic, state, networking, storage, security, billing, or math.",
+            },
+            instructions: "Classify what kind of file and change this diff makes.",
+        },
+        risk: {
+            type: "score",
+            criteria: [
+                "0: impossible to cause a bug, regression, false test pass, or compliance/policy error",
+                "1: very low risk trivial/generated/boilerplate edit",
+                "2: moderate risk (could have a subtle bug or contract mismatch)",
+                "3: high risk behavioral, privacy, concurrency, CI gate, or API contract change",
+                "4: critical defect surface (auth, billing, persistence, parsing, security, compliance)",
+            ],
+            instructions: "Rate the risk that this file diff contains a real defect, broken CI check, false-passing test, or wrong compliance/policy claim.",
+        },
+        adversarial_surface: {
+            type: "choice",
+            criteria: {
+                yes: "Diff touches input/flag/path parsing, concurrency/async/caching/persistence, boundary math/caps, privacy/permissions, API contracts, CI validation scripts, or public policy/compliance claims.",
+                no: "Simple straightforward, generated, or boilerplate change with no subtle edge-case, concurrency, security, CI-gate, or compliance surface.",
+            },
+            instructions: "Does this diff warrant a second adversarial review pass in addition to a standard pass?",
+        },
+    });
+    usages.push(s1.usage);
+    const changeClass = s1.answers.change_class.choice;
+    const risk = s1.answers.risk.score;
+    const pAdversarial = s1.answers.adversarial_surface.probabilities.yes;
+    let pHiddenDefect = 0;
+    if (!neverSkip && changeClass === "unit_test_or_internal_docs" && risk < 1.8) {
+        const s2 = await jev.ask(state, {
+            hidden_defect_risk: {
+                type: "choice",
+                criteria: {
+                    yes: "Weakens a CI/security gate, introduces a silently false-passing assertion on critical safety logic, or makes a public compliance/privacy misstatement.",
+                    no: "Routine unit test coverage, internal developer docs/README, or harmless test scaffolding.",
+                },
+                instructions: "Could this test or internal doc file harbor a real safety/compliance defect or silently weakened gate?",
+            },
+        });
+        usages.push(s2.usage);
+        pHiddenDefect = s2.answers.hidden_defect_risk.probabilities.yes;
+    }
+    let passes;
+    let effort;
+    const genSkipMax = mode === "conservative" ? 1.45 : 1.85;
+    const docSkipMax = mode === "conservative" ? 1.15 : 1.55;
+    const onePassRiskMax = mode === "conservative" ? 1.90 : 2.25;
+    const onePassAdvMax = mode === "conservative" ? 0.50 : 0.62;
+    if (!neverSkip && changeClass === "generated_or_cosmetic" && risk < genSkipMax) {
+        passes = 0;
+        effort = "none";
+    }
+    else if (!neverSkip && changeClass === "unit_test_or_internal_docs" && risk < docSkipMax && pHiddenDefect < 0.45) {
+        passes = 0;
+        effort = "none";
+    }
+    else if (changeClass === "compliance_or_ci_script") {
+        if (risk < 2.0 && pAdversarial < 0.55) {
+            passes = 1;
+            effort = "low";
+        }
+        else {
+            passes = 2;
+            effort = "high";
+        }
+    }
+    else if (risk < onePassRiskMax && pAdversarial < onePassAdvMax) {
+        passes = 1;
+        effort = "low";
+    }
+    else {
+        passes = 2;
+        effort = "high";
+    }
+    return { passes, effort, changeClass, risk, pAdversarial, pHiddenDefect, usages };
+}
+const HUNK_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm;
+function focusedHeadAroundDiff(headText, fileDiff, radius = 60, maxChars = 18_000) {
+    if (headText.length <= maxChars)
+        return headText;
+    const lines = headText.split("\n");
+    const ranges = [];
+    for (const m of fileDiff.matchAll(HUNK_RE)) {
+        const start = Math.max(1, Number(m[1]) - radius);
+        const count = Number(m[2] || "1");
+        const end = Math.min(lines.length, Number(m[1]) + count + radius);
+        if (ranges.length > 0 && start <= ranges[ranges.length - 1][1] + 5) {
+            ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], end);
+        }
+        else {
+            ranges.push([start, end]);
+        }
+    }
+    if (ranges.length === 0)
+        return headText.slice(0, maxChars);
+    const parts = [];
+    for (const [s, e] of ranges) {
+        parts.push(`--- lines ${s}..${e} ---`);
+        for (let ln = s; ln <= e; ln++)
+            parts.push(`${ln}: ${lines[ln - 1] ?? ""}`);
+    }
+    return parts.join("\n").slice(0, maxChars);
+}
+async function verifyCandidateWithJev(jev, input, thresholds = { standalone: 0.65, hybridLo: 0.30, hybridHi: 0.72 }) {
+    if (!input.fileDiff.trim()) {
+        // Missing per-file diff: fail closed to frontier escalation rather than risking false contradiction.
+        return {
+            score: 0.5,
+            pValid: 0.5,
+            pIntro: 0.5,
+            confScore: 2,
+            approved: false,
+            disposition: "escalate",
+            reason: "missing per-file diff; escalated to frontier gate",
+            usages: [],
+        };
+    }
+    const headSlice = focusedHeadAroundDiff(input.headFile, input.fileDiff, 60, 18_000);
+    const contractBlock = input.contractEvidence
+        ? `\n\n=== EXACT-HEAD CONTRACT EVIDENCE ===\n${input.contractEvidence.slice(0, 6_000)}`
+        : "";
+    const state = [
+        `FILE: ${input.file}`,
+        input.severity ? `SEVERITY: ${input.severity}` : "",
+        `CANDIDATE FINDING: ${input.description}`,
+        "",
+        "=== FILE PR DIFF ('-' removed, '+' added) ===",
+        input.fileDiff.slice(0, 16_000),
+        "",
+        "=== EXACT HEAD FILE AROUND CHANGED HUNKS ===",
+        headSlice,
+        contractBlock,
+    ].filter(Boolean).join("\n");
+    try {
+        const resp = await jev.ask(state, {
+            contradicted_or_fixed: {
+                type: "choice",
+                criteria: {
+                    valid_unfixed: "The candidate finding describes a concrete defect that is NOT fixed or contradicted by the EXACT HEAD FILE.",
+                    contradicted_or_fixed: "The EXACT HEAD FILE or '+' lines in the PR DIFF clearly ALREADY FIX, HANDLE, OR CONTRADICT the candidate finding.",
+                },
+                instructions: "Check whether the EXACT HEAD FILE or '+' lines in the PR DIFF clearly disprove/already fix the CANDIDATE FINDING. " +
+                    "Choose 'contradicted_or_fixed' ONLY if you can verify from the supplied code that the safeguard/fix is already present or the claim is factually false.",
+            },
+            pr_introduced: {
+                type: "choice",
+                criteria: {
+                    yes: "The PR diff introduced, worsened, or failed to update the code described in the finding.",
+                    no: "The PR diff actually fixed the finding (moving from broken '-' to fixed '+'), or did not cause it.",
+                },
+                instructions: "Checking '-' vs '+' lines carefully: did this PR introduce/leave this defect (yes), or did '+' lines fix it (no)?",
+            },
+            confidence_score: {
+                type: "score",
+                criteria: [
+                    "0: clearly false, contradicted, or fixed by '+' lines",
+                    "1: likely false, stale, or speculative style nit",
+                    "2: uncertain / needs second look",
+                    "3: likely real concrete defect introduced by PR",
+                    "4: definite concrete defect visible in diff + HEAD",
+                ],
+                instructions: "Rate confidence that this finding is a concrete, unfixed defect introduced by this PR and should be APPROVED.",
+            },
+        });
+        const pValid = resp.answers.contradicted_or_fixed.probabilities.valid_unfixed;
+        const pIntro = resp.answers.pr_introduced.probabilities.yes;
+        const confScore = resp.answers.confidence_score.score;
+        const score = 0.40 * pValid + 0.35 * pIntro + 0.25 * (confScore / 4.0);
+        const disposition = score <= thresholds.hybridLo ? "reject" : score >= thresholds.hybridHi ? "approve" : "escalate";
+        return {
+            score,
+            pValid,
+            pIntro,
+            confScore,
+            approved: score >= thresholds.standalone,
+            disposition,
+            reason: `jev score=${score.toFixed(3)} (pValid=${pValid.toFixed(2)}, pIntro=${pIntro.toFixed(2)}, conf=${confScore.toFixed(2)}/4)`,
+            usages: [resp.usage],
+        };
+    }
+    catch (error) {
+        core.warning(`Jev precision gate failed for ${input.file}; escalating candidate to frontier gate: ${error}`);
+        return {
+            score: 0.5,
+            pValid: 0.5,
+            pIntro: 0.5,
+            confScore: 2,
+            approved: false,
+            disposition: "escalate",
+            reason: "jev-gate-error; escalated to frontier gate",
+            usages: [],
+        };
+    }
+}
+async function deduplicateApprovedWithJev(jev, approved, maxPairsPerFile = DEFAULT_DEDUP_MAX_PAIRS_PER_FILE) {
+    const kept = [];
+    const usages = [];
+    const pairsCheckedByFile = new Map();
+    let dropped = 0;
+    for (const cand of approved) {
+        const fileKey = cand.finding.file || "";
+        const sameFile = fileKey ? kept.filter((k) => k.finding.file === fileKey) : [];
+        let isDup = false;
+        for (const existing of sameFile) {
+            const checked = pairsCheckedByFile.get(fileKey) ?? 0;
+            if (checked >= maxPairsPerFile)
+                break;
+            pairsCheckedByFile.set(fileKey, checked + 1);
+            const state = [
+                `FILE: ${fileKey}`,
+                `FINDING A [${existing.severity} line=${existing.finding.line ?? "?"}]: ${existing.finding.description}`,
+                `FINDING B [${cand.severity} line=${cand.finding.line ?? "?"}]: ${cand.finding.description}`,
+            ].join("\n");
+            try {
+                const resp = await jev.ask(state, {
+                    same_root_cause: {
+                        type: "choice",
+                        criteria: {
+                            same_root_cause: "FINDING A and FINDING B describe the exact same underlying bug/root cause in this file (merely paraphrased by two passes).",
+                            distinct_bugs: "FINDING A and FINDING B describe genuinely different bugs or failure mechanisms.",
+                        },
+                        instructions: "Do FINDING A and FINDING B report the same underlying root cause, or two distinct bugs?",
+                    },
+                });
+                usages.push(resp.usage);
+                const ans = resp.answers.same_root_cause;
+                if (ans.choice === "same_root_cause" && ans.probabilities.same_root_cause >= 0.65) {
+                    isDup = true;
+                    dropped += 1;
+                    const order = { high: 3, medium: 2, low: 1, suggestions: 0 };
+                    if (order[cand.severity] > order[existing.severity]) {
+                        const idx = kept.indexOf(existing);
+                        if (idx >= 0)
+                            kept[idx] = cand;
+                    }
+                    break;
+                }
+            }
+            catch (error) {
+                core.warning(`Jev dedup failed for ${fileKey}; keeping both findings: ${error}`);
+            }
+        }
+        if (!isDup)
+            kept.push(cand);
+    }
+    return { kept, dropped, usages };
+}
+//# sourceMappingURL=jev-triage.js.map
+
+/***/ }),
+
 /***/ 3316:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -1664,14 +2240,14 @@ class LLMClient {
         }
     }
     /** Records every completed call's wall time, stage and concurrency on `calls`. */
-    async chatCompletion(systemPrompt, userContent, jsonResponseMode = false) {
+    async chatCompletion(systemPrompt, userContent, jsonResponseMode = false, effortOverride) {
         const stage = (0, review_timing_1.currentStage)();
         const startMs = Date.now();
         this.inFlight += 1;
         const inFlight = this.inFlight;
         let result;
         try {
-            result = await this.completion(systemPrompt, userContent, jsonResponseMode);
+            result = await this.completion(systemPrompt, userContent, jsonResponseMode, effortOverride);
             return result;
         }
         finally {
@@ -1686,9 +2262,9 @@ class LLMClient {
             this.inFlight -= 1;
         }
     }
-    async completion(systemPrompt, userContent, jsonResponseMode) {
+    async completion(systemPrompt, userContent, jsonResponseMode, effortOverride) {
         if (this.localAgent) {
-            const result = await this.localAgentCompletion(systemPrompt, userContent);
+            const result = await this.localAgentCompletion(systemPrompt, userContent, effortOverride);
             this.recordMetrics(result);
             return result;
         }
@@ -1699,7 +2275,7 @@ class LLMClient {
             try {
                 core.info(`LLM attempt ${attempt}/${this.maxAttempts}: waiting for provider...`);
                 await this.progress(`Waiting for provider (attempt ${attempt}/${this.maxAttempts})…`);
-                const request = this.buildRequest(systemPrompt, userContent, useJson);
+                const request = this.buildRequest(systemPrompt, userContent, useJson, effortOverride);
                 const result = this.routerModel
                     ? await this.streamChatCompletion(request)
                     : await this.blockingChatCompletion(request);
@@ -1748,7 +2324,7 @@ class LLMClient {
         this.metrics.outputTokens += result.usage.outputTokens;
         this.metrics.reasoningOutputTokens += result.usage.reasoningOutputTokens;
     }
-    async localAgentCompletion(systemPrompt, userContent) {
+    async localAgentCompletion(systemPrompt, userContent, effortOverride) {
         let root;
         try {
             root = await (0, promises_1.mkdtemp)((0, path_1.join)(process.env.RUNNER_TEMP || (0, os_1.tmpdir)(), "robin-agent-"));
@@ -1764,8 +2340,8 @@ class LLMClient {
                 userContent,
             ].join("\n\n"), { mode: 0o600 });
             const timeoutSeconds = Math.max(1, Math.floor(this.timeoutMs / 1000));
-            const seat = SUBSCRIPTION_SEATS.get(this.model);
-            if (!seat) {
+            const baseSeat = SUBSCRIPTION_SEATS.get(this.model);
+            if (!baseSeat) {
                 const stdout = await runFile("/usr/bin/python3", [
                     (0, path_1.join)(__dirname, "../scripts/deploy-completion.py"), prompt, String(timeoutSeconds),
                 ], { timeout: this.timeoutMs + 6000, maxBuffer: 10 * 1024 * 1024, env: { HOME, PATH: "/usr/bin:/bin" } });
@@ -1777,6 +2353,7 @@ class LLMClient {
                 }
                 return result;
             }
+            const seat = effortOverride ? { ...baseSeat, effort: effortOverride } : baseSeat;
             // darma discovers the matching T3 root (~/.t3, ~/.t3-*) for the named instance
             // and writes its run directory under TMPDIR, inside `root`, removed below.
             const stdout = await runFile(DARMA, [
@@ -1881,7 +2458,7 @@ class LLMClient {
             throw error;
         }
     }
-    buildRequest(systemPrompt, userContent, jsonResponseMode) {
+    buildRequest(systemPrompt, userContent, jsonResponseMode, effortOverride) {
         const request = {
             model: this.model,
             ...(this.providerOptions.user ? { user: this.providerOptions.user } : {}),
@@ -1896,8 +2473,9 @@ class LLMClient {
         if (this.maxOutputTokens) {
             request.max_tokens = this.maxOutputTokens;
         }
-        if (this.reasoningEffort) {
-            request.reasoning_effort = this.reasoningEffort;
+        const effectiveEffort = this.reasoningEffort ? (effortOverride ?? this.reasoningEffort) : undefined;
+        if (effectiveEffort) {
+            request.reasoning_effort = effectiveEffort;
         }
         if (jsonResponseMode) {
             request.response_format = { type: "json_object" };
@@ -2170,6 +2748,8 @@ const commands_1 = __nccwpck_require__(367);
 const events_1 = __nccwpck_require__(6420);
 const review_run_1 = __nccwpck_require__(7917);
 const review_core_1 = __nccwpck_require__(5105);
+const jev_client_1 = __nccwpck_require__(6994);
+const jev_triage_1 = __nccwpck_require__(8029);
 const review_timing_1 = __nccwpck_require__(4220);
 const review_settings_1 = __nccwpck_require__(5111);
 const status_1 = __nccwpck_require__(5699);
@@ -2261,6 +2841,16 @@ async function run() {
         const councilFallbackModel = core.getInput("council-fallback-model") || "";
         if (councilFallbackModel && !councilModel)
             throw new Error("council-fallback-model requires council-model");
+        const jevMode = (0, jev_triage_1.parseRobinJevMode)(core.getInput("jev-mode") || "off");
+        const jevApiKeyInput = core.getInput("jev-api-key") || "";
+        const jevClient = jevMode === "off" ? undefined : (() => {
+            const resolvedKey = (0, jev_client_1.resolveJevApiKey)({ inputKey: jevApiKeyInput, allowRollyEnv: baseUrl === "rolly-agent" });
+            if (!resolvedKey) {
+                throw new Error(`jev-mode '${jevMode}' requires jev-api-key input or TYPESAFE_API_KEY`);
+            }
+            core.setSecret(resolvedKey);
+            return new jev_client_1.JevClient({ apiKey: resolvedKey });
+        })();
         const providerOptions = (0, llm_usage_1.parseLlmProviderOptions)(core.getInput("llm-user"), core.getInput("llm-metadata"), core.getInput("llm-usage-jsonl"));
         if (providerOptions.usageJsonl)
             core.setOutput("llm-usage-jsonl", providerOptions.usageJsonl);
@@ -2355,18 +2945,24 @@ async function run() {
         }
         else {
             const timings = new review_timing_1.ReviewTimings();
-            const { findings, evidenceRequests, usedFollowups } = await (0, review_core_1.runReviewCore)({
+            const { findings, evidenceRequests, usedFollowups, jevSummary } = await (0, review_core_1.runReviewCore)({
                 git: gitUtils, owner, repo, baseRef, headRef, reviewDiff, maxDiffSize, pieceConcurrency: review_core_1.PIECE_CONCURRENCY,
-                reviewInstructions, jsonResponseMode: useJsonMode, llm: primary, council, timings,
+                reviewInstructions, jsonResponseMode: useJsonMode, llm: primary, council,
+                jev: jevClient && jevMode !== "off" ? { client: jevClient, mode: jevMode } : undefined,
+                timings,
                 loadPriorFindings: () => loadPriorRobinFindings(octokit, owner, repo, prNumber),
             });
             const metrics = primary.getMetrics();
             const timingReceipt = timings.receipt((0, review_core_1.seatCalls)(primary, model, council));
             const fallbackReceipt = (0, primary_seat_1.primaryFallbackReceipt)(primary);
+            const jevReceipt = jevSummary ? (0, review_core_1.formatJevReceipt)(jevSummary) : undefined;
             core.info(timingReceipt);
+            if (jevReceipt)
+                core.info(jevReceipt);
             findings.summary += [
                 "",
                 `Robin metrics: ${(metrics.durationMs / 1000).toFixed(1)}s · ${metrics.calls} calls · ${metrics.inputTokens} input tokens (${metrics.cachedInputTokens} cached) · ${metrics.outputTokens} output tokens (${metrics.reasoningOutputTokens} reasoning) · ${evidenceRequests} evidence requests · ${usedFollowups} evidence follow-ups`,
+                ...(jevReceipt ? [jevReceipt] : []),
                 ...(fallbackReceipt ? [fallbackReceipt] : []),
                 ...(council ? [(0, council_1.councilReceipt)(primary.model, council)] : []),
                 timingReceipt,
@@ -2772,8 +3368,8 @@ function createPrimarySeat(seat, fallback) {
         ...seat,
         fallbacks,
         replaced: [],
-        chatCompletion(systemPrompt, userContent, jsonResponseMode) {
-            return onPrimarySeat(primary, (active) => active.chatCompletion(systemPrompt, userContent, jsonResponseMode));
+        chatCompletion(systemPrompt, userContent, jsonResponseMode, effortOverride) {
+            return onPrimarySeat(primary, (active) => active.chatCompletion(systemPrompt, userContent, jsonResponseMode, effortOverride));
         },
         getMetrics() {
             const current = primary.llm.getMetrics();
@@ -3387,6 +3983,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.MAX_REVIEW_PIECES = exports.PIECE_CONCURRENCY = void 0;
+exports.formatJevReceipt = formatJevReceipt;
 exports.mapPool = mapPool;
 exports.reviewPieces = reviewPieces;
 exports.runReviewCore = runReviewCore;
@@ -3404,10 +4001,19 @@ const precision_gate_1 = __nccwpck_require__(1006);
 const contract_discovery_1 = __nccwpck_require__(9972);
 const discovery_1 = __nccwpck_require__(7211);
 const evidence_loop_1 = __nccwpck_require__(356);
+const jev_triage_1 = __nccwpck_require__(8029);
 /** Eight pieces keep both seats busy without the local startup/memory cost of 12–16.
  * See the measured concurrency sweep in the phase-1 speed handoff (2026-11-14).
  */
 exports.PIECE_CONCURRENCY = 8;
+function formatJevReceipt(summary) {
+    const triagePart = summary.mode === "full"
+        ? ` · triage 0/1/2-pass=${summary.skippedPieces}/${summary.singlePassPieces}/${summary.fullPieces}`
+        : "";
+    return `Robin jev (${summary.mode}): ${summary.calls} calls ($${summary.usd.toFixed(5)})${triagePart}`
+        + ` · gate approved ${summary.gateApproved}, rejected ${summary.gateRejected}, escalated ${summary.gateEscalated}`
+        + (summary.dedupDropped > 0 ? ` · dedup -${summary.dedupDropped}` : "");
+}
 /**
  * Runs `run` over `items` with at most `limit` in flight, starting the next item
  * as soon as one finishes. Results keep input order; the first rejection rejects.
@@ -3446,14 +4052,34 @@ function reviewPieces(reviewDiff, maxDiffSize) {
 }
 /** Discovery on every piece, then one precision gate over all candidates. Posts nothing. */
 async function runReviewCore(input) {
-    const { git, owner, repo, baseRef, headRef, reviewDiff, reviewInstructions, jsonResponseMode, llm, council, timings } = input;
+    const { git, owner, repo, baseRef, headRef, reviewDiff, reviewInstructions, jsonResponseMode, llm, council, jev, timings } = input;
     const pieces = reviewPieces(reviewDiff, input.maxDiffSize);
     const reviewedPaths = (0, contract_discovery_1.changedHeadPaths)(reviewDiff);
     const reviewBudget = new discovery_1.ReviewBudget(Math.min(4, Math.max(1, Math.ceil(pieces.length / 2))), Date.now() + 205_000);
+    const jevStartStats = jev ? { ...jev.client.stats } : undefined;
+    const jevCounts = { skippedPieces: 0, singlePassPieces: 0, fullPieces: 0, gateApproved: 0, gateRejected: 0, gateEscalated: 0, dedupDropped: 0 };
+    const emptyReview = { summary: "", high: [], medium: [], low: [], suggestions: [], rawResponse: "" };
     // Prior findings and contract evidence need no piece results, so they load while pieces run.
     const [reviews, priorRobinFindings, contractEvidence] = await Promise.all([
         mapPool(pieces, input.pieceConcurrency, async (piece, index) => {
             const number = index + 1;
+            if (jev?.mode === "full") {
+                const triage = await timings.time("jev-triage", () => (0, jev_triage_1.triagePieceWithJev)(jev.client, piece, "balanced"), number);
+                core.info(`Chunk ${number}/${pieces.length} jev-triage -> ${triage.passes} pass(es) [${triage.changeClass}, risk=${triage.risk.toFixed(2)}, pAdv=${triage.pAdversarial.toFixed(2)}${triage.reason ? `, ${triage.reason}` : ""}]`);
+                if (triage.passes === 0) {
+                    jevCounts.skippedPieces += 1;
+                    core.info(timings.pieceLine(number, pieces.length));
+                    return { review: emptyReview, evidenceRequests: 0, followedUp: false };
+                }
+                if (triage.passes === 1) {
+                    jevCounts.singlePassPieces += 1;
+                    const context = await timings.time("context", () => (0, review_context_1.buildFileContext)(git, owner, repo, piece, baseRef, headRef), number);
+                    const review = await timings.time("discovery", () => discoverSinglePass(llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined), number);
+                    core.info(timings.pieceLine(number, pieces.length));
+                    return { review, evidenceRequests: 0, followedUp: false };
+                }
+                jevCounts.fullPieces += 1;
+            }
             core.info(`Reviewing chunk ${number}/${pieces.length}...`);
             const context = await timings.time("context", () => (0, review_context_1.buildFileContext)(git, owner, repo, piece, baseRef, headRef), number);
             const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode, (requests) => timings.time("evidence", () => (0, evidence_loop_1.executeEvidenceRequests)(git, owner, repo, headRef, requests), number), reviewBudget, timings, number, council);
@@ -3465,17 +4091,35 @@ async function runReviewCore(input) {
     ]);
     const candidateReviews = reviews.map(({ review }) => review);
     const evidenceRequests = reviews.reduce((total, review) => total + review.evidenceRequests, 0);
-    const findings = await timings.time("final-gate", () => runFinalGate(llm, candidateReviews, reviewDiff, contractEvidence, priorRobinFindings, reviewInstructions, council));
-    return { findings, pieces: pieces.length, evidenceRequests, usedFollowups: reviewBudget.usedFollowups };
+    const findings = await timings.time("final-gate", () => runFinalGate({
+        llm, reviews: candidateReviews, diff: reviewDiff, contractEvidence, priorRobinFindings, reviewInstructions,
+        git, owner, repo, headRef, council, jev, jevCounts,
+    }));
+    const jevSummary = jev && jevStartStats ? {
+        mode: jev.mode,
+        calls: jev.client.stats.calls - jevStartStats.calls,
+        inputTokens: jev.client.stats.inputTokens - jevStartStats.inputTokens,
+        usd: jev.client.stats.usd - jevStartStats.usd,
+        ...jevCounts,
+    } : undefined;
+    return { findings, pieces: pieces.length, evidenceRequests, usedFollowups: reviewBudget.usedFollowups, jevSummary };
 }
-async function runReview(llm, diff, reviewInstructions, jsonResponseMode, context = "", focusInstructions = "") {
+async function runReview(llm, diff, reviewInstructions, jsonResponseMode, context = "", focusInstructions = "", effortOverride) {
     const systemPrompt = (0, review_prompts_1.getReviewPrompt)(reviewInstructions);
     const userContent = [
         buildReviewInput(diff, context),
         focusInstructions && `REVIEW FOCUS:\n${focusInstructions}`,
     ].filter(Boolean).join("\n\n");
     core.info("Getting full code review...");
-    return await llm.chatCompletion(systemPrompt, userContent, jsonResponseMode);
+    return await llm.chatCompletion(systemPrompt, userContent, jsonResponseMode, effortOverride);
+}
+async function discoverSinglePass(llm, diff, context, reviewInstructions, jsonResponseMode, effortOverride) {
+    const focus = "Look for concrete bugs, broken contracts, regressions, and security or data-loss issues introduced by this diff.";
+    const response = await runReview(llm, diff, reviewInstructions, jsonResponseMode, context, focus, effortOverride);
+    const parsed = review_parser_1.ReviewParser.parseDetailed(response.content);
+    if (!(0, review_retry_1.shouldRetryStructuredReview)(parsed.findings, parsed.usedJson))
+        return parsed.findings;
+    return review_parser_1.ReviewParser.parse((await runReview(llm, diff, reviewInstructions, true, context, `${focus}\n\nReturn ONLY a single valid JSON object.`, effortOverride)).content);
 }
 async function discoverPiece(llm, diff, context, reviewInstructions, jsonResponseMode, loadEvidence, budget, timings, piece, council) {
     const completeWith = (seat) => async (instructions) => {
@@ -3501,7 +4145,8 @@ async function discoverPiece(llm, diff, context, reviewInstructions, jsonRespons
     });
     return (0, discovery_1.runDiscovery)(complete, loadEvidence, budget, councilComplete, (stage, run) => timings.time(stage, run, piece));
 }
-async function runFinalGate(llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, council) {
+async function runFinalGate(input) {
+    const { llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts } = input;
     const candidates = (0, precision_gate_1.buildPrecisionCandidates)(reviews);
     core.info(`Precision gate: ${candidates.length} candidates`);
     const summary = "";
@@ -3510,54 +4155,140 @@ async function runFinalGate(llm, reviews, diff, contractEvidence, priorRobinFind
             council.gateVoted = true;
         return { summary, high: [], medium: [], low: [], suggestions: [], rawResponse: "" };
     }
-    const precisionPrompt = [reviewInstructions, review_prompts_1.PRECISION_INSTRUCTIONS].filter(Boolean).join("\n\n");
-    const precisionInput = [
-        "CANDIDATES:",
-        JSON.stringify(candidates),
-        contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${(0, contract_discovery_1.wrapContractSearchEvidence)(contractEvidence)}`,
-        priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
-        `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, candidates.map(({ finding }) => finding))}`,
-    ].filter(Boolean).join("\n\n");
-    // A council seat that cannot vote leaves the primary verdict standing.
-    const councilVote = council && (async () => {
+    let autoApproved = [];
+    let frontierCandidates = candidates;
+    const hasPriorFindings = priorRobinFindings.trim().length > 0;
+    if (jev) {
+        const fileDiffMap = new Map();
+        for (const file of (0, diff_filter_1.splitDiffIntoFiles)(diff)) {
+            fileDiffMap.set(file.path, file.content);
+        }
+        const headCache = new Map();
+        const loadHead = async (path) => {
+            if (!path)
+                return "";
+            if (headCache.has(path))
+                return headCache.get(path) || "";
+            const content = await git.getFileContent(owner, repo, path, headRef).catch(() => "");
+            headCache.set(path, content);
+            return content;
+        };
+        const verdicts = await mapPool(candidates, exports.PIECE_CONCURRENCY, async (cand) => {
+            const cFile = cand.finding.file || "";
+            const fileDiff = fileDiffMap.get(cFile) || "";
+            const headFile = await loadHead(cFile);
+            const verdict = await (0, jev_triage_1.verifyCandidateWithJev)(jev.client, {
+                file: cFile,
+                description: cand.finding.description,
+                severity: cand.severity,
+                fileDiff,
+                headFile,
+                contractEvidence,
+            });
+            return { cand, verdict };
+        });
+        const escalated = [];
+        for (const { cand, verdict } of verdicts) {
+            if (verdict.disposition === "reject") {
+                jevCounts.gateRejected += 1;
+            }
+            else if (verdict.disposition === "approve") {
+                jevCounts.gateApproved += 1;
+                autoApproved.push(cand);
+            }
+            else {
+                jevCounts.gateEscalated += 1;
+                escalated.push(cand);
+            }
+        }
+        frontierCandidates = escalated;
+        if (frontierCandidates.length === 0 && autoApproved.length === 0) {
+            if (council)
+                council.gateVoted = true;
+            return { summary, high: [], medium: [], low: [], suggestions: [], rawResponse: "" };
+        }
+        // When priorRobinFindings exist (/robin re-review), frontier gate MUST still run to deduplicate against prior comments.
+        if (frontierCandidates.length === 0 && !hasPriorFindings) {
+            const deduped = await (0, jev_triage_1.deduplicateApprovedWithJev)(jev.client, autoApproved);
+            jevCounts.dedupDropped += deduped.dropped;
+            const merged = { summary, high: [], medium: [], low: [], suggestions: [], rawResponse: "" };
+            for (const c of deduped.kept)
+                merged[c.severity].push(c.finding);
+            if (council)
+                council.gateVoted = true;
+            deduplicateFindings(merged);
+            return merged;
+        }
+    }
+    let frontierReview = { summary, high: [], medium: [], low: [], suggestions: [], rawResponse: "" };
+    if (frontierCandidates.length > 0 || hasPriorFindings) {
+        // When prior findings exist, every non-rejected candidate goes through the frontier gate so already_reported works.
+        const gateCandidates = hasPriorFindings ? [...frontierCandidates, ...autoApproved] : frontierCandidates;
+        if (hasPriorFindings)
+            autoApproved = [];
+        const precisionPrompt = [reviewInstructions, review_prompts_1.PRECISION_INSTRUCTIONS].filter(Boolean).join("\n\n");
+        const precisionInput = [
+            "CANDIDATES:",
+            JSON.stringify(gateCandidates),
+            contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${(0, contract_discovery_1.wrapContractSearchEvidence)(contractEvidence)}`,
+            priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
+            `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, gateCandidates.map(({ finding }) => finding))}`,
+        ].filter(Boolean).join("\n\n");
+        const councilVote = council && (async () => {
+            try {
+                const vote = await (0, council_1.onCouncilSeat)(council, (seat) => seat.chatCompletion(precisionPrompt, precisionInput, true));
+                return (0, precision_gate_1.selectApprovedCandidates)(gateCandidates, vote.content, summary);
+            }
+            catch (error) {
+                if (error instanceof subscription_limit_1.SubscriptionLimitError)
+                    throw error;
+                core.warning(`Council seat ${council.model} could not vote: ${error}`);
+                return undefined;
+            }
+        })();
+        const [firstVerdict, vote] = await Promise.all([
+            llm.chatCompletion(precisionPrompt, precisionInput, true), councilVote,
+        ]);
+        let verdict = firstVerdict;
         try {
-            const vote = await (0, council_1.onCouncilSeat)(council, (seat) => seat.chatCompletion(precisionPrompt, precisionInput, true));
-            return (0, precision_gate_1.selectApprovedCandidates)(candidates, vote.content, summary);
+            frontierReview = (0, precision_gate_1.selectApprovedCandidates)(gateCandidates, verdict.content, summary);
         }
-        catch (error) {
-            if (error instanceof subscription_limit_1.SubscriptionLimitError)
-                throw error;
-            core.warning(`Council seat ${council.model} could not vote: ${error}`);
-            return undefined;
+        catch {
+            try {
+                verdict = await llm.chatCompletion(`${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, precisionInput, true);
+                frontierReview = (0, precision_gate_1.selectApprovedCandidates)(gateCandidates, verdict.content, summary);
+            }
+            catch (error) {
+                if (error instanceof subscription_limit_1.SubscriptionLimitError)
+                    throw error;
+                core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
+                frontierReview = (0, precision_gate_1.retainAllCandidates)(gateCandidates, summary, verdict.content);
+            }
         }
-    })();
-    // Attach both rejection handlers immediately: a quota refusal from one seat
-    // must not become an unhandled rejection while the other is still working.
-    const [firstVerdict, vote] = await Promise.all([
-        llm.chatCompletion(precisionPrompt, precisionInput, true), councilVote,
-    ]);
-    let verdict = firstVerdict;
+        if (council && vote) {
+            const merged = (0, precision_gate_1.mergeCouncilVerdicts)(frontierReview, vote);
+            frontierReview = merged.review;
+            council.splitVerdicts = merged.splitVerdicts;
+            council.gateVoted = true;
+        }
+    }
+    // Merge Jev auto-approved findings with frontier-approved findings and deduplicate
+    const combinedCandidates = [
+        ...autoApproved,
+        ...(0, precision_gate_1.buildPrecisionCandidates)([frontierReview]),
+    ];
     let precise;
-    try {
-        precise = (0, precision_gate_1.selectApprovedCandidates)(candidates, verdict.content, summary);
+    if (jev && combinedCandidates.length > 1) {
+        const deduped = await (0, jev_triage_1.deduplicateApprovedWithJev)(jev.client, combinedCandidates);
+        jevCounts.dedupDropped += deduped.dropped;
+        precise = { summary, high: [], medium: [], low: [], suggestions: [], rawResponse: frontierReview.rawResponse };
+        for (const c of deduped.kept)
+            precise[c.severity].push(c.finding);
     }
-    catch {
-        try {
-            verdict = await llm.chatCompletion(`${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, precisionInput, true);
-            precise = (0, precision_gate_1.selectApprovedCandidates)(candidates, verdict.content, summary);
-        }
-        catch (error) {
-            if (error instanceof subscription_limit_1.SubscriptionLimitError)
-                throw error;
-            core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
-            precise = (0, precision_gate_1.retainAllCandidates)(candidates, summary, verdict.content);
-        }
-    }
-    if (council && vote) {
-        const merged = (0, precision_gate_1.mergeCouncilVerdicts)(precise, vote);
-        precise = merged.review;
-        council.splitVerdicts = merged.splitVerdicts;
-        council.gateVoted = true;
+    else {
+        precise = { summary, high: [], medium: [], low: [], suggestions: [], rawResponse: frontierReview.rawResponse };
+        for (const c of combinedCandidates)
+            precise[c.severity].push(c.finding);
     }
     deduplicateFindings(precise);
     return precise;
@@ -4149,7 +4880,7 @@ exports.percentile = percentile;
 const async_hooks_1 = __nccwpck_require__(290);
 /** The review's timed stages, in pipeline order. */
 exports.REVIEW_STAGES = [
-    "context", "discovery", "evidence", "followup", "prior-findings", "contract-evidence", "final-gate",
+    "jev-triage", "context", "discovery", "evidence", "followup", "prior-findings", "contract-evidence", "final-gate",
 ];
 const current = new async_hooks_1.AsyncLocalStorage();
 /** The stage (and piece) the calling code runs under, so a seat can attribute its calls. */

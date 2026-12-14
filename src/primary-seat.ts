@@ -23,8 +23,8 @@ export function createPrimarySeat(seat: Seat, fallback?: Seat | Seat[]): Primary
     ...seat,
     fallbacks,
     replaced: [],
-    chatCompletion(systemPrompt, userContent, jsonResponseMode) {
-      return onPrimarySeat(primary, (active) => active.chatCompletion(systemPrompt, userContent, jsonResponseMode));
+    chatCompletion(systemPrompt, userContent, jsonResponseMode, effortOverride) {
+      return onPrimarySeat(primary, (active) => active.chatCompletion(systemPrompt, userContent, jsonResponseMode, effortOverride));
     },
     getMetrics() {
       const current = primary.llm.getMetrics();

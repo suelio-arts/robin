@@ -24,6 +24,7 @@ const ACTION_ONLY_SECRETS = new Set([
   "llm-api-key",
   "llm-base-url",
   "model",
+  "jev-api-key",
 ]);
 
 /** Workflow-only input (not an action input). */

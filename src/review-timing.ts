@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "async_hooks";
 
 /** The review's timed stages, in pipeline order. */
 export const REVIEW_STAGES = [
-  "context", "discovery", "evidence", "followup", "prior-findings", "contract-evidence", "final-gate",
+  "jev-triage", "context", "discovery", "evidence", "followup", "prior-findings", "contract-evidence", "final-gate",
 ] as const;
 export type ReviewStage = typeof REVIEW_STAGES[number];
 

@@ -248,7 +248,8 @@ export class LLMClient {
   async chatCompletion(
     systemPrompt: string,
     userContent: string,
-    jsonResponseMode = false
+    jsonResponseMode = false,
+    effortOverride?: ReasoningEffort
   ): Promise<ChatCompletionResult> {
     const stage = currentStage();
     const startMs = Date.now();
@@ -256,7 +257,7 @@ export class LLMClient {
     const inFlight = this.inFlight;
     let result: ChatCompletionResult | undefined;
     try {
-      result = await this.completion(systemPrompt, userContent, jsonResponseMode);
+      result = await this.completion(systemPrompt, userContent, jsonResponseMode, effortOverride);
       return result;
     } finally {
       const span: CallSpan = {...stage, startMs, endMs: Date.now(), providerMs: result?.usage?.durationMs,
@@ -274,10 +275,11 @@ export class LLMClient {
   private async completion(
     systemPrompt: string,
     userContent: string,
-    jsonResponseMode: boolean
+    jsonResponseMode: boolean,
+    effortOverride?: ReasoningEffort
   ): Promise<ChatCompletionResult> {
     if (this.localAgent) {
-      const result = await this.localAgentCompletion(systemPrompt, userContent);
+      const result = await this.localAgentCompletion(systemPrompt, userContent, effortOverride);
       this.recordMetrics(result);
       return result;
     }
@@ -292,7 +294,7 @@ export class LLMClient {
         await this.progress(
           `Waiting for provider (attempt ${attempt}/${this.maxAttempts})…`
         );
-        const request = this.buildRequest(systemPrompt, userContent, useJson);
+        const request = this.buildRequest(systemPrompt, userContent, useJson, effortOverride);
         const result = this.routerModel
           ? await this.streamChatCompletion(request)
           : await this.blockingChatCompletion(request);
@@ -358,7 +360,8 @@ export class LLMClient {
 
   private async localAgentCompletion(
     systemPrompt: string,
-    userContent: string
+    userContent: string,
+    effortOverride?: ReasoningEffort
   ): Promise<ChatCompletionResult> {
     let root: string | undefined;
     try {
@@ -375,8 +378,8 @@ export class LLMClient {
         userContent,
       ].join("\n\n"), { mode: 0o600 });
       const timeoutSeconds = Math.max(1, Math.floor(this.timeoutMs / 1000));
-      const seat = SUBSCRIPTION_SEATS.get(this.model);
-      if (!seat) {
+      const baseSeat = SUBSCRIPTION_SEATS.get(this.model);
+      if (!baseSeat) {
         const stdout = await runFile("/usr/bin/python3", [
           join(__dirname, "../scripts/deploy-completion.py"), prompt, String(timeoutSeconds),
         ], {timeout: this.timeoutMs + 6000, maxBuffer: 10 * 1024 * 1024, env: {HOME, PATH: "/usr/bin:/bin"}});
@@ -388,6 +391,7 @@ export class LLMClient {
         }
         return result;
       }
+      const seat = effortOverride ? {...baseSeat, effort: effortOverride} : baseSeat;
       // darma discovers the matching T3 root (~/.t3, ~/.t3-*) for the named instance
       // and writes its run directory under TMPDIR, inside `root`, removed below.
       const stdout = await runFile(DARMA, [
@@ -503,7 +507,8 @@ export class LLMClient {
   private buildRequest(
     systemPrompt: string,
     userContent: string,
-    jsonResponseMode: boolean
+    jsonResponseMode: boolean,
+    effortOverride?: ReasoningEffort
   ): OpenAI.Chat.Completions.ChatCompletionCreateParams {
     const request: OpenAI.Chat.Completions.ChatCompletionCreateParams = {
       model: this.model,
@@ -521,8 +526,9 @@ export class LLMClient {
       request.max_tokens = this.maxOutputTokens;
     }
 
-    if (this.reasoningEffort) {
-      request.reasoning_effort = this.reasoningEffort;
+    const effectiveEffort = this.reasoningEffort ? (effortOverride ?? this.reasoningEffort) : undefined;
+    if (effectiveEffort) {
+      request.reasoning_effort = effectiveEffort;
     }
 
     if (jsonResponseMode) {

@@ -92,6 +92,14 @@ inputs:
     description: "Request JSON object responses when the provider supports response_format. Leave empty to use repo config or default true."
     required: false
     default: ""
+  jev-mode:
+    description: "Optional Typesafe Jev acceleration mode: off (default), gate (hybrid Jev precision gate + semantic dedup), or full (Stage-0 triage + effort routing + hybrid gate + semantic dedup)."
+    required: false
+    default: "off"
+  jev-api-key:
+    description: "Optional Typesafe API key for jev-mode (otherwise read from TYPESAFE_API_KEY, or ~/.credentials/mix/env/backend.env on rolly-agent runners)."
+    required: false
+    default: ""
 
 outputs:
   llm-usage-jsonl:

@@ -1,5 +1,5 @@
 import * as core from "@actions/core";
-import type { LLMClient } from "./llm-client";
+import type { LLMClient, ReasoningEffort } from "./llm-client";
 import { SubscriptionLimitError } from "./subscription-limit";
 import { type CouncilSeat, onCouncilSeat } from "./council";
 import type { ChatSeat, PrimarySeat } from "./primary-seat";
@@ -10,16 +10,51 @@ import { chunkDiffByFile, splitDiffIntoFiles } from "./diff-filter";
 import { annotateDiffWithLineNumbers } from "./diff-annotate";
 import { PRECISION_INSTRUCTIONS, getReviewPrompt } from "./prompts/review-prompts";
 import { buildFileContext } from "./review-context";
-import { buildPrecisionCandidates, mergeCouncilVerdicts, retainAllCandidates, selectApprovedCandidates } from "./precision-gate";
+import { buildPrecisionCandidates, mergeCouncilVerdicts, PrecisionCandidate, retainAllCandidates, selectApprovedCandidates } from "./precision-gate";
 import { buildContractSearchEvidence, changedHeadPaths, extractChangedContractQueries, wrapContractSearchEvidence } from "./contract-discovery";
 import { ReviewBudget, runDiscovery } from "./discovery";
 import { executeEvidenceRequests } from "./evidence-loop";
 import { type CallSpan, ReviewTimings } from "./review-timing";
+import type { JevClient } from "./jev-client";
+import {
+  deduplicateApprovedWithJev,
+  type RobinJevMode,
+  triagePieceWithJev,
+  verifyCandidateWithJev,
+} from "./jev-triage";
 
 /** Eight pieces keep both seats busy without the local startup/memory cost of 12–16.
  * See the measured concurrency sweep in the phase-1 speed handoff (2026-11-14).
  */
 export const PIECE_CONCURRENCY = 8;
+
+export interface ReviewJevOptions {
+  client: JevClient;
+  mode: Exclude<RobinJevMode, "off">;
+}
+
+export interface ReviewJevSummary {
+  mode: Exclude<RobinJevMode, "off">;
+  calls: number;
+  inputTokens: number;
+  usd: number;
+  skippedPieces: number;
+  singlePassPieces: number;
+  fullPieces: number;
+  gateApproved: number;
+  gateRejected: number;
+  gateEscalated: number;
+  dedupDropped: number;
+}
+
+export function formatJevReceipt(summary: ReviewJevSummary): string {
+  const triagePart = summary.mode === "full"
+    ? ` · triage 0/1/2-pass=${summary.skippedPieces}/${summary.singlePassPieces}/${summary.fullPieces}`
+    : "";
+  return `Robin jev (${summary.mode}): ${summary.calls} calls ($${summary.usd.toFixed(5)})${triagePart}`
+    + ` · gate approved ${summary.gateApproved}, rejected ${summary.gateRejected}, escalated ${summary.gateEscalated}`
+    + (summary.dedupDropped > 0 ? ` · dedup -${summary.dedupDropped}` : "");
+}
 
 export interface ReviewCoreInput {
   git: Pick<GitUtils, "getFileContent" | "getTreePaths" | "searchPaths">;
@@ -34,6 +69,7 @@ export interface ReviewCoreInput {
   jsonResponseMode: boolean;
   llm: ChatSeat;
   council?: CouncilSeat;
+  jev?: ReviewJevOptions;
   loadPriorFindings: () => Promise<string>;
   timings: ReviewTimings;
 }
@@ -43,6 +79,7 @@ export interface ReviewCoreResult {
   pieces: number;
   evidenceRequests: number;
   usedFollowups: number;
+  jevSummary?: ReviewJevSummary;
 }
 
 /**
@@ -82,14 +119,38 @@ export function reviewPieces(reviewDiff: string, maxDiffSize: number): string[] 
 
 /** Discovery on every piece, then one precision gate over all candidates. Posts nothing. */
 export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreResult> {
-  const {git, owner, repo, baseRef, headRef, reviewDiff, reviewInstructions, jsonResponseMode, llm, council, timings} = input;
+  const {git, owner, repo, baseRef, headRef, reviewDiff, reviewInstructions, jsonResponseMode, llm, council, jev, timings} = input;
   const pieces = reviewPieces(reviewDiff, input.maxDiffSize);
   const reviewedPaths = changedHeadPaths(reviewDiff);
   const reviewBudget = new ReviewBudget(Math.min(4, Math.max(1, Math.ceil(pieces.length / 2))), Date.now() + 205_000);
+  const jevStartStats = jev ? {...jev.client.stats} : undefined;
+  const jevCounts = {skippedPieces: 0, singlePassPieces: 0, fullPieces: 0, gateApproved: 0, gateRejected: 0, gateEscalated: 0, dedupDropped: 0};
+  const emptyReview: StructuredReview = {summary: "", high: [], medium: [], low: [], suggestions: [], rawResponse: ""};
   // Prior findings and contract evidence need no piece results, so they load while pieces run.
   const [reviews, priorRobinFindings, contractEvidence] = await Promise.all([
     mapPool(pieces, input.pieceConcurrency, async (piece, index) => {
       const number = index + 1;
+      if (jev?.mode === "full") {
+        const triage = await timings.time("jev-triage", () => triagePieceWithJev(jev.client, piece, "balanced"), number);
+        core.info(
+          `Chunk ${number}/${pieces.length} jev-triage -> ${triage.passes} pass(es) [${triage.changeClass}, risk=${triage.risk.toFixed(2)}, pAdv=${triage.pAdversarial.toFixed(2)}${triage.reason ? `, ${triage.reason}` : ""}]`
+        );
+        if (triage.passes === 0) {
+          jevCounts.skippedPieces += 1;
+          core.info(timings.pieceLine(number, pieces.length));
+          return {review: emptyReview, evidenceRequests: 0, followedUp: false};
+        }
+        if (triage.passes === 1) {
+          jevCounts.singlePassPieces += 1;
+          const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
+          const review = await timings.time("discovery", () => discoverSinglePass(
+            llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined
+          ), number);
+          core.info(timings.pieceLine(number, pieces.length));
+          return {review, evidenceRequests: 0, followedUp: false};
+        }
+        jevCounts.fullPieces += 1;
+      }
       core.info(`Reviewing chunk ${number}/${pieces.length}...`);
       const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
       const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode,
@@ -106,10 +167,18 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
   ]);
   const candidateReviews = reviews.map(({review}) => review);
   const evidenceRequests = reviews.reduce((total, review) => total + review.evidenceRequests, 0);
-  const findings = await timings.time("final-gate", () => runFinalGate(
-    llm, candidateReviews, reviewDiff, contractEvidence, priorRobinFindings, reviewInstructions, council
-  ));
-  return {findings, pieces: pieces.length, evidenceRequests, usedFollowups: reviewBudget.usedFollowups};
+  const findings = await timings.time("final-gate", () => runFinalGate({
+    llm, reviews: candidateReviews, diff: reviewDiff, contractEvidence, priorRobinFindings, reviewInstructions,
+    git, owner, repo, headRef, council, jev, jevCounts,
+  }));
+  const jevSummary: ReviewJevSummary | undefined = jev && jevStartStats ? {
+    mode: jev.mode,
+    calls: jev.client.stats.calls - jevStartStats.calls,
+    inputTokens: jev.client.stats.inputTokens - jevStartStats.inputTokens,
+    usd: jev.client.stats.usd - jevStartStats.usd,
+    ...jevCounts,
+  } : undefined;
+  return {findings, pieces: pieces.length, evidenceRequests, usedFollowups: reviewBudget.usedFollowups, jevSummary};
 }
 
 async function runReview(
@@ -118,7 +187,8 @@ async function runReview(
   reviewInstructions: string,
   jsonResponseMode: boolean,
   context = "",
-  focusInstructions = ""
+  focusInstructions = "",
+  effortOverride?: ReasoningEffort
 ) {
   const systemPrompt = getReviewPrompt(reviewInstructions);
   const userContent = [
@@ -126,7 +196,24 @@ async function runReview(
     focusInstructions && `REVIEW FOCUS:\n${focusInstructions}`,
   ].filter(Boolean).join("\n\n");
   core.info("Getting full code review...");
-  return await llm.chatCompletion(systemPrompt, userContent, jsonResponseMode);
+  return await llm.chatCompletion(systemPrompt, userContent, jsonResponseMode, effortOverride);
+}
+
+async function discoverSinglePass(
+  llm: ChatSeat,
+  diff: string,
+  context: string,
+  reviewInstructions: string,
+  jsonResponseMode: boolean,
+  effortOverride?: ReasoningEffort
+): Promise<StructuredReview> {
+  const focus = "Look for concrete bugs, broken contracts, regressions, and security or data-loss issues introduced by this diff.";
+  const response = await runReview(llm, diff, reviewInstructions, jsonResponseMode, context, focus, effortOverride);
+  const parsed = ReviewParser.parseDetailed(response.content);
+  if (!shouldRetryStructuredReview(parsed.findings, parsed.usedJson)) return parsed.findings;
+  return ReviewParser.parse((await runReview(
+    llm, diff, reviewInstructions, true, context, `${focus}\n\nReturn ONLY a single valid JSON object.`, effortOverride
+  )).content);
 }
 
 async function discoverPiece(
@@ -164,15 +251,22 @@ async function discoverPiece(
   return runDiscovery(complete, loadEvidence, budget, councilComplete, (stage, run) => timings.time(stage, run, piece));
 }
 
-async function runFinalGate(
-  llm: ChatSeat,
-  reviews: StructuredReview[],
-  diff: string,
-  contractEvidence: string,
-  priorRobinFindings: string,
-  reviewInstructions: string,
-  council?: CouncilSeat
-): Promise<StructuredReview> {
+async function runFinalGate(input: {
+  llm: ChatSeat;
+  reviews: StructuredReview[];
+  diff: string;
+  contractEvidence: string;
+  priorRobinFindings: string;
+  reviewInstructions: string;
+  git: Pick<GitUtils, "getFileContent">;
+  owner: string;
+  repo: string;
+  headRef: string;
+  council?: CouncilSeat;
+  jev?: ReviewJevOptions;
+  jevCounts: {gateApproved: number; gateRejected: number; gateEscalated: number; dedupDropped: number};
+}): Promise<StructuredReview> {
+  const {llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts} = input;
   const candidates = buildPrecisionCandidates(reviews);
   core.info(`Precision gate: ${candidates.length} candidates`);
   const summary = "";
@@ -180,49 +274,132 @@ async function runFinalGate(
     if (council) council.gateVoted = true;
     return {summary, high: [], medium: [], low: [], suggestions: [], rawResponse: ""};
   }
-  const precisionPrompt = [reviewInstructions, PRECISION_INSTRUCTIONS].filter(Boolean).join("\n\n");
-  const precisionInput = [
-    "CANDIDATES:",
-    JSON.stringify(candidates),
-    contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${wrapContractSearchEvidence(contractEvidence)}`,
-    priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
-    `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, candidates.map(({finding}) => finding))}`,
-  ].filter(Boolean).join("\n\n");
-  // A council seat that cannot vote leaves the primary verdict standing.
-  const councilVote = council && (async () => {
-    try {
-      const vote = await onCouncilSeat(council, (seat) => seat.chatCompletion(precisionPrompt, precisionInput, true));
-      return selectApprovedCandidates(candidates, vote.content, summary);
-    } catch (error) {
-      if (error instanceof SubscriptionLimitError) throw error;
-      core.warning(`Council seat ${council.model} could not vote: ${error}`);
-      return undefined;
+
+  let autoApproved: PrecisionCandidate[] = [];
+  let frontierCandidates: PrecisionCandidate[] = candidates;
+  const hasPriorFindings = priorRobinFindings.trim().length > 0;
+
+  if (jev) {
+    const fileDiffMap = new Map<string, string>();
+    for (const file of splitDiffIntoFiles(diff)) {
+      fileDiffMap.set(file.path, file.content);
     }
-  })();
-  // Attach both rejection handlers immediately: a quota refusal from one seat
-  // must not become an unhandled rejection while the other is still working.
-  const [firstVerdict, vote] = await Promise.all([
-    llm.chatCompletion(precisionPrompt, precisionInput, true), councilVote,
-  ]);
-  let verdict = firstVerdict;
-  let precise: StructuredReview;
-  try {
-    precise = selectApprovedCandidates(candidates, verdict.content, summary);
-  } catch {
-    try {
-      verdict = await llm.chatCompletion(`${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, precisionInput, true);
-      precise = selectApprovedCandidates(candidates, verdict.content, summary);
-    } catch (error) {
-      if (error instanceof SubscriptionLimitError) throw error;
-      core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
-      precise = retainAllCandidates(candidates, summary, verdict.content);
+    const headCache = new Map<string, string>();
+    const loadHead = async (path: string): Promise<string> => {
+      if (!path) return "";
+      if (headCache.has(path)) return headCache.get(path) || "";
+      const content = await git.getFileContent(owner, repo, path, headRef).catch(() => "");
+      headCache.set(path, content);
+      return content;
+    };
+
+    const verdicts = await mapPool(candidates, PIECE_CONCURRENCY, async (cand) => {
+      const cFile = cand.finding.file || "";
+      const fileDiff = fileDiffMap.get(cFile) || "";
+      const headFile = await loadHead(cFile);
+      const verdict = await verifyCandidateWithJev(jev.client, {
+        file: cFile,
+        description: cand.finding.description,
+        severity: cand.severity,
+        fileDiff,
+        headFile,
+        contractEvidence,
+      });
+      return {cand, verdict};
+    });
+
+    const escalated: PrecisionCandidate[] = [];
+    for (const {cand, verdict} of verdicts) {
+      if (verdict.disposition === "reject") {
+        jevCounts.gateRejected += 1;
+      } else if (verdict.disposition === "approve") {
+        jevCounts.gateApproved += 1;
+        autoApproved.push(cand);
+      } else {
+        jevCounts.gateEscalated += 1;
+        escalated.push(cand);
+      }
+    }
+    frontierCandidates = escalated;
+
+    if (frontierCandidates.length === 0 && autoApproved.length === 0) {
+      if (council) council.gateVoted = true;
+      return {summary, high: [], medium: [], low: [], suggestions: [], rawResponse: ""};
+    }
+
+    // When priorRobinFindings exist (/robin re-review), frontier gate MUST still run to deduplicate against prior comments.
+    if (frontierCandidates.length === 0 && !hasPriorFindings) {
+      const deduped = await deduplicateApprovedWithJev(jev.client, autoApproved);
+      jevCounts.dedupDropped += deduped.dropped;
+      const merged: StructuredReview = {summary, high: [], medium: [], low: [], suggestions: [], rawResponse: ""};
+      for (const c of deduped.kept) merged[c.severity].push(c.finding);
+      if (council) council.gateVoted = true;
+      deduplicateFindings(merged);
+      return merged;
     }
   }
-  if (council && vote) {
-    const merged = mergeCouncilVerdicts(precise, vote);
-    precise = merged.review;
-    council.splitVerdicts = merged.splitVerdicts;
-    council.gateVoted = true;
+
+  let frontierReview: StructuredReview = {summary, high: [], medium: [], low: [], suggestions: [], rawResponse: ""};
+  if (frontierCandidates.length > 0 || hasPriorFindings) {
+    // When prior findings exist, every non-rejected candidate goes through the frontier gate so already_reported works.
+    const gateCandidates = hasPriorFindings ? [...frontierCandidates, ...autoApproved] : frontierCandidates;
+    if (hasPriorFindings) autoApproved = [];
+    const precisionPrompt = [reviewInstructions, PRECISION_INSTRUCTIONS].filter(Boolean).join("\n\n");
+    const precisionInput = [
+      "CANDIDATES:",
+      JSON.stringify(gateCandidates),
+      contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${wrapContractSearchEvidence(contractEvidence)}`,
+      priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
+      `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, gateCandidates.map(({finding}) => finding))}`,
+    ].filter(Boolean).join("\n\n");
+    const councilVote = council && (async () => {
+      try {
+        const vote = await onCouncilSeat(council, (seat) => seat.chatCompletion(precisionPrompt, precisionInput, true));
+        return selectApprovedCandidates(gateCandidates, vote.content, summary);
+      } catch (error) {
+        if (error instanceof SubscriptionLimitError) throw error;
+        core.warning(`Council seat ${council.model} could not vote: ${error}`);
+        return undefined;
+      }
+    })();
+    const [firstVerdict, vote] = await Promise.all([
+      llm.chatCompletion(precisionPrompt, precisionInput, true), councilVote,
+    ]);
+    let verdict = firstVerdict;
+    try {
+      frontierReview = selectApprovedCandidates(gateCandidates, verdict.content, summary);
+    } catch {
+      try {
+        verdict = await llm.chatCompletion(`${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, precisionInput, true);
+        frontierReview = selectApprovedCandidates(gateCandidates, verdict.content, summary);
+      } catch (error) {
+        if (error instanceof SubscriptionLimitError) throw error;
+        core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
+        frontierReview = retainAllCandidates(gateCandidates, summary, verdict.content);
+      }
+    }
+    if (council && vote) {
+      const merged = mergeCouncilVerdicts(frontierReview, vote);
+      frontierReview = merged.review;
+      council.splitVerdicts = merged.splitVerdicts;
+      council.gateVoted = true;
+    }
+  }
+
+  // Merge Jev auto-approved findings with frontier-approved findings and deduplicate
+  const combinedCandidates: PrecisionCandidate[] = [
+    ...autoApproved,
+    ...buildPrecisionCandidates([frontierReview]),
+  ];
+  let precise: StructuredReview;
+  if (jev && combinedCandidates.length > 1) {
+    const deduped = await deduplicateApprovedWithJev(jev.client, combinedCandidates);
+    jevCounts.dedupDropped += deduped.dropped;
+    precise = {summary, high: [], medium: [], low: [], suggestions: [], rawResponse: frontierReview.rawResponse};
+    for (const c of deduped.kept) precise[c.severity].push(c.finding);
+  } else {
+    precise = {summary, high: [], medium: [], low: [], suggestions: [], rawResponse: frontierReview.rawResponse};
+    for (const c of combinedCandidates) precise[c.severity].push(c.finding);
   }
 
   deduplicateFindings(precise);

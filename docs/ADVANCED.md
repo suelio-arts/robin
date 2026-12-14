@@ -126,6 +126,8 @@ Available on the [direct action](../action.yml) and the [reusable workflow](../.
 | `review-instructions-file` | `.github/code-reviewer.md` | Rules file on the base branch |
 | `config-file` | `.github/robin.yml` | Repo config path on the base branch |
 | `use-json-response-mode` | empty (defer to repo config, else true) | Request `response_format: json_object` when supported. Pass `"true"` / `"false"` on the reusable workflow |
+| `jev-mode` | `off` | Optional Typesafe Jev (`jev-1.13.0`) acceleration: `off` (default), `gate` (hybrid Jev precision gate + semantic dedup), or `full` (Stage-0 file triage + per-call effort routing + hybrid gate + semantic dedup). Note: when enabled, PR diffs are sent to Typesafe |
+| `jev-api-key` / `TYPESAFE_API_KEY` | empty | Optional Typesafe API key for `jev-mode` (falls back to `TYPESAFE_API_KEY` env var, or `~/.credentials/mix/env/backend.env` on `rolly-agent` self-hosted runners) |
 
 ## Action outputs
 

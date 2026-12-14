@@ -24,7 +24,9 @@ import {
   resolveReviewTarget,
   setPostedOutputs,
 } from "./review-run";
-import { PIECE_CONCURRENCY, reviewPieces, runReviewCore, seatCalls } from "./review-core";
+import { formatJevReceipt, PIECE_CONCURRENCY, reviewPieces, runReviewCore, seatCalls } from "./review-core";
+import { JevClient, resolveJevApiKey } from "./jev-client";
+import { parseRobinJevMode } from "./jev-triage";
 import { ReviewTimings } from "./review-timing";
 import { loadRepoConfig, loadReviewInstructions } from "./review-settings";
 import { statusComment, statusLine } from "./status";
@@ -140,6 +142,16 @@ async function run(): Promise<void> {
     const councilModel = core.getInput("council-model") || "";
     const councilFallbackModel = core.getInput("council-fallback-model") || "";
     if (councilFallbackModel && !councilModel) throw new Error("council-fallback-model requires council-model");
+    const jevMode = parseRobinJevMode(core.getInput("jev-mode") || "off");
+    const jevApiKeyInput = core.getInput("jev-api-key") || "";
+    const jevClient = jevMode === "off" ? undefined : (() => {
+      const resolvedKey = resolveJevApiKey({inputKey: jevApiKeyInput, allowRollyEnv: baseUrl === "rolly-agent"});
+      if (!resolvedKey) {
+        throw new Error(`jev-mode '${jevMode}' requires jev-api-key input or TYPESAFE_API_KEY`);
+      }
+      core.setSecret(resolvedKey);
+      return new JevClient({apiKey: resolvedKey});
+    })();
     const providerOptions = parseLlmProviderOptions(core.getInput("llm-user"), core.getInput("llm-metadata"), core.getInput("llm-usage-jsonl"));
     if (providerOptions.usageJsonl) core.setOutput("llm-usage-jsonl", providerOptions.usageJsonl);
     const reasoningEffortInput = core.getInput("reasoning-effort") || "";
@@ -260,18 +272,23 @@ async function run(): Promise<void> {
       await show(statusLine.summarized(headSha));
     } else {
       const timings = new ReviewTimings();
-      const {findings, evidenceRequests, usedFollowups} = await runReviewCore({
+      const {findings, evidenceRequests, usedFollowups, jevSummary} = await runReviewCore({
         git: gitUtils, owner, repo, baseRef, headRef, reviewDiff, maxDiffSize, pieceConcurrency: PIECE_CONCURRENCY,
-        reviewInstructions, jsonResponseMode: useJsonMode, llm: primary, council, timings,
+        reviewInstructions, jsonResponseMode: useJsonMode, llm: primary, council,
+        jev: jevClient && jevMode !== "off" ? {client: jevClient, mode: jevMode} : undefined,
+        timings,
         loadPriorFindings: () => loadPriorRobinFindings(octokit!, owner, repo, prNumber!),
       });
       const metrics = primary.getMetrics();
       const timingReceipt = timings.receipt(seatCalls(primary, model, council));
       const fallbackReceipt = primaryFallbackReceipt(primary);
+      const jevReceipt = jevSummary ? formatJevReceipt(jevSummary) : undefined;
       core.info(timingReceipt);
+      if (jevReceipt) core.info(jevReceipt);
       findings.summary += [
         "",
         `Robin metrics: ${(metrics.durationMs / 1000).toFixed(1)}s · ${metrics.calls} calls · ${metrics.inputTokens} input tokens (${metrics.cachedInputTokens} cached) · ${metrics.outputTokens} output tokens (${metrics.reasoningOutputTokens} reasoning) · ${evidenceRequests} evidence requests · ${usedFollowups} evidence follow-ups`,
+        ...(jevReceipt ? [jevReceipt] : []),
         ...(fallbackReceipt ? [fallbackReceipt] : []),
         ...(council ? [councilReceipt(primary.model, council)] : []),
         timingReceipt,

@@ -38,7 +38,9 @@ jobs:
       # String-typed defer-to-config knob: expression avoids actionlint bool/string clash.
       use-json-response-mode: ${{ 'true' }}
       runner: '"ubuntu-latest"'
+      jev-mode: "off"
     secrets:
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
       LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
       LLM_MODEL: ${{ secrets.LLM_MODEL }}
+      TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}

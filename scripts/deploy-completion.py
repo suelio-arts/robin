@@ -15,7 +15,7 @@ import urllib.request
 
 KEY = (Path("/Users/rolly") if sys.platform == "darwin" else Path.home()) / ".credentials/deploy-api-key"
 URL = "https://api.deploy.com/api/v1/chat/completions"
-MODEL = "deepseek-ai/deepseek-v4.1-flash-1017"
+MODEL = "deepseek-ai/deepseek-v4.1-flash-1214"
 EFFORT = "high"
 
 

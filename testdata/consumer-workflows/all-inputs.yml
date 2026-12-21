@@ -24,7 +24,7 @@ jobs:
       llm-metadata: '{"feature":"review"}'
       llm-usage-jsonl: "receipts.jsonl"
       fallback-model: deepseek-v4.1-flash-deploy
-      council-model: opus-5-5-medium-subscription
+      council-model: opus-5-6-medium-subscription
       council-fallback-model: deepseek-v4.1-flash-deploy
       reasoning-effort: low
       max-diff-size: "25000"

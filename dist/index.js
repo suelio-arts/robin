@@ -2109,8 +2109,8 @@ const SUBSCRIPTION_FAMILIES = {
     "sol-6.2": { instance: "codex", model: "gpt-6.2-sol" },
     "luna-6": { instance: "codex", model: "gpt-6-luna" },
     "luna-6-personal": { instance: "codex-personal", model: "gpt-6-luna" },
-    "opus-5-5": { instance: "claudeAgent", model: "claude-opus-5-5" },
-    "sonnet-5-5": { instance: "claudeAgent", model: "claude-sonnet-5-5" },
+    "opus-5-6": { instance: "claudeAgent", model: "claude-opus-5-6" },
+    "sonnet-5-6": { instance: "claudeAgent", model: "claude-sonnet-5-6" },
     "gemini-4-carbon": { instance: "antigravity", model: "gemini-4-carbon" },
 };
 const SEAT_EFFORTS = ["low", "medium", "high"];

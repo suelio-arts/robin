@@ -286,7 +286,7 @@ offer it as a separate next step. Source: [skills/robin/SKILL.md](skills/robin/S
 
 On the trusted Rolly runner, subscription seats are named
 `<family>-<low|medium|high>-subscription`, with family `sol-6.2` or `luna-6`
-(Codex), `opus-5-5` or `sonnet-5-5` (Claude), or `gemini-4-carbon`
+(Codex), `opus-5-6` or `sonnet-5-6` (Claude), or `gemini-4-carbon`
 (Antigravity). Each call is one tool-free [`darma t3 run`](https://github.com/daydemir/darma-fleet#subscription-completions-for-automation-darma-t3-run)
 on that provider's T3 Code account (`~/.t3`). darma refuses API-key billing
 before launch, starts the provider with an allowlisted environment and no

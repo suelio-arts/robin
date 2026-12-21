@@ -36,7 +36,7 @@ function fakeDarma(meta: Record<string, unknown>, events?: object[]) {
 
 describe("LLMClient", () => {
   it.each([
-    ["opus-5-5-low-subscription", "claude", "quota", "quota exhausted"],
+    ["opus-5-6-low-subscription", "claude", "quota", "quota exhausted"],
     ["sol-6.2-medium-subscription", "codex", "quota", "quota exhausted"],
     ["gemini-4-carbon-medium-subscription", "antigravity", "rate-limit", "rate limit reached"],
   ])("reports %s limits explicitly with no automatic retry", async (model, provider, kind, detail) => {
@@ -73,7 +73,7 @@ describe("LLMClient", () => {
   ];
   const codexEvents = [{type: "turn.completed", usage: {input_tokens: 100, cached_input_tokens: 40, output_tokens: 20, reasoning_output_tokens: 5}}];
   it.each([
-    ["opus-5-5-low-subscription", "claudeAgent", "claude", "claude-opus-5-5", "low", claudeEvents,
+    ["opus-5-6-low-subscription", "claudeAgent", "claude", "claude-opus-5-6", "low", claudeEvents,
       {inputTokens: 120, cachedInputTokens: 90, outputTokens: 5, reasoningOutputTokens: 0, durationMs: 1500}],
     ["sol-6.2-medium-subscription", "codex", "codex", "gpt-6.2-sol", "medium", codexEvents,
       {inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, durationMs: 1500}],
@@ -154,12 +154,13 @@ describe("LLMClient", () => {
 
 
   it("accepts only known subscription families at low, medium or high effort", () => {
-    for (const family of ["sol-6.2", "luna-6", "luna-6-personal", "opus-5-5", "sonnet-5-5", "gemini-4-carbon"]) {
+    for (const family of ["sol-6.2", "luna-6", "luna-6-personal", "opus-5-6", "sonnet-5-6", "gemini-4-carbon"]) {
       for (const effort of ["low", "medium", "high"]) {
         expect(() => new LLMClient("rolly-agent", "", `${family}-${effort}-subscription`)).not.toThrow();
       }
     }
-    for (const model of ["opus-5-high-subscription", "luna-5-6-low-subscription", "sol-6-low-subscription",
+    for (const model of ["opus-5-high-subscription", "opus-5-5-low-subscription", "sonnet-5-5-low-subscription",
+      "luna-5-6-low-subscription", "sol-6-low-subscription",
       "sol-6.2-xhigh-subscription", "gpt-6.2-sol", "sol-6.1-medium-subscription"]) {
       expect(() => new LLMClient("rolly-agent", "", model)).toThrow("Unsupported Robin local agent");
     }

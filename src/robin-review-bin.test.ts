@@ -1305,7 +1305,7 @@ describe("robin-review pr --local", () => {
   it("refuses a non-subscription council seat", () => {
     writeFixture();
 
-    const result = local(["--council-model", "opus-5-5-medium-api"]);
+    const result = local(["--council-model", "opus-5-6-medium-api"]);
 
     expect(result.status).toBe(1);
     expect(JSON.parse(result.stdout).message).toContain("-subscription");

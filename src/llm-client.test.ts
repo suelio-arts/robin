@@ -116,7 +116,7 @@ describe("LLMClient", () => {
 
   it("runs the DeepSeek fallback seat on the Deploy API with an API-billed receipt", async () => {
     const result = {content: "clean", model: "deepseek-v4.1-flash-deploy", callId: "deploy-call",
-      provenance: {provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1017", effort: "high"},
+      provenance: {provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214", effort: "high"},
       usage: {inputTokens: 10, cachedInputTokens: 0, outputTokens: 3, reasoningOutputTokens: 2}};
     mock.mockReset();
     mock.mockImplementation((_file, _args, _options, callback: Callback) => callback(null, JSON.stringify(result), ""));

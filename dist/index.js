@@ -2118,7 +2118,7 @@ const SEAT_EFFORTS = ["low", "medium", "high"];
 const SUBSCRIPTION_SEATS = new Map(Object.entries(SUBSCRIPTION_FAMILIES).flatMap(([family, seat]) => SEAT_EFFORTS.map((effort) => [`${family}-${effort}-subscription`, { ...seat, effort }])));
 // DeepSeek is the one API-billed exception to subscription-only seats.
 const DEPLOY_SEAT = "deepseek-v4.1-flash-deploy";
-const DEPLOY_RECEIPT = { provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1017", effort: "high" };
+const DEPLOY_RECEIPT = { provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214", effort: "high" };
 exports.LOCAL_AGENT_COMPLETION_CONTRACT = [
     "Act as a stateless model completion, not an autonomous coding agent.",
     "Do not call tools, run commands, read files, browse, or inspect any repository.",

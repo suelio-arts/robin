@@ -126,11 +126,9 @@ describe("LLMClient", () => {
     expect(mock.mock.calls[0][1][0]).toBe(join(__dirname, "../scripts", "deploy-completion.py"));
     expect(mock.mock.calls[0][2].env).toEqual({HOME: EXPECTED_HOME, PATH: "/usr/bin:/bin"});
     expect(client.getMetrics()).toEqual(expect.objectContaining({calls: 1, inputTokens: 10, outputTokens: 3}));
-    const mediumResult = {...result, provenance: {...result.provenance, effort: "medium"}};
-    mock.mockImplementation((_file, _args, _options, callback: Callback) => callback(null, JSON.stringify(mediumResult), ""));
-    expect(await client.chatCompletion("system", "user")).toEqual(mediumResult);
     for (const badProvenance of [
       {...result.provenance, auth: "subscription"},
+      {...result.provenance, effort: "medium"},
       {...result.provenance, effort: "low"},
     ]) {
       mock.mockImplementation((_file, _args, _options, callback: Callback) => callback(null, JSON.stringify({...result,
@@ -140,7 +138,7 @@ describe("LLMClient", () => {
   });
 
   it("surfaces the clean Deploy stderr reason instead of raw command or temp prompt paths", async () => {
-    const cleanReason = "Robin Deploy completion failed: Deploy API did not finish a nonempty text completion from the requested model (model='deepseek-ai/deepseek-v4.1-flash-1214', effort=medium, finish_reason='length', content_len=0, completion_tokens=32768, reasoning_tokens=32768)";
+    const cleanReason = "Robin Deploy completion failed: Deploy API did not finish a nonempty text completion from the requested model (model='deepseek-ai/deepseek-v4.1-flash-1214', effort=high, finish_reason='length', content_len=0, completion_tokens=32768, reasoning_tokens=16384)";
     mock.mockReset();
     mock.mockImplementation((_file, _args, _options, callback: Callback) =>
       callback(
@@ -163,7 +161,7 @@ describe("LLMClient", () => {
       callback(
         Object.assign(new Error("Command failed: /usr/bin/python3 .../prompt.md 180"), {killed: true, signal: "SIGTERM"}),
         "",
-        ""
+        "Robin Deploy completion failed: Completion cancelled\n"
       ));
     await expect(client.chatCompletion("system", "user")).rejects.toThrow(
       "Robin Deploy completion failed: timed out after 180 seconds."

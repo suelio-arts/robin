@@ -6,6 +6,16 @@ import { OutcomeCounts, ZERO_COUNTS, appendOutcomeMarker, buildOutcomeMarker } f
 /** Marker present in every Robin review body; used to recognize Robin's own reviews. */
 export const ROBIN_SIGNATURE = ":bow_and_arrow: Robin";
 
+/** Commit status context shown in the PR Checks tab. */
+export const ROBIN_STATUS_CONTEXT = "Robin Review";
+const MAX_COMMIT_STATUS_DESCRIPTION = 140;
+
+function formatStatusDescription(text: string): string {
+  const line = text.split("\n").map((part) => part.trim()).find(Boolean) ?? "";
+  if (line.length <= MAX_COMMIT_STATUS_DESCRIPTION) return line;
+  return `${line.slice(0, MAX_COMMIT_STATUS_DESCRIPTION - 1)}…`;
+}
+
 /** What a terminal post returns so the caller can emit a receipt. */
 export interface PostedReview {
   id: number;
@@ -20,6 +30,34 @@ export class GitHubReviewer {
   constructor(octokit: Octokit, maxComments = 25) {
     this.octokit = octokit;
     this.maxComments = Number.isFinite(maxComments) ? Math.max(0, maxComments) : 25;
+  }
+
+  /**
+   * Post a commit status on the reviewed PR head so success and failure appear
+   * in the PR's Checks tab even when Robin ran via `workflow_dispatch` on `main`.
+   * Best-effort: repos without `statuses: write` log a warning instead of failing.
+   */
+  async postCommitStatus(
+    owner: string,
+    repo: string,
+    headSha: string,
+    state: "success" | "failure",
+    description: string,
+    targetUrl?: string
+  ): Promise<void> {
+    try {
+      await this.octokit.rest.repos.createCommitStatus({
+        owner,
+        repo,
+        sha: headSha,
+        state,
+        context: ROBIN_STATUS_CONTEXT,
+        description: formatStatusDescription(description),
+        ...(targetUrl ? { target_url: targetUrl } : {}),
+      });
+    } catch (error) {
+      core.warning(`Could not post Robin commit status (${state}): ${error}`);
+    }
   }
 
   async postFailureReview(

@@ -6,23 +6,28 @@ import { parseOutcomeMarker } from "./outcome";
 import {
   ReviewTarget,
   handleReviewFailure,
+  postReviewedReceipt,
   postSkippedReceipt,
   resolveReviewTarget,
 } from "./review-run";
+import { ROBIN_STATUS_CONTEXT } from "./github-reviewer";
 
 const HEAD = "a".repeat(40);
 const STALE = "b".repeat(40);
 
 function mockOctokit(createReviewResult: unknown = {data: {id: 99, html_url: "https://gh/r/1#pullrequestreview-99"}}) {
   const createReview = jest.fn().mockResolvedValue(createReviewResult);
+  const createCommitStatus = jest.fn().mockResolvedValue({});
   const get = jest.fn();
   return {
     createReview,
+    createCommitStatus,
     get,
     octokit: {
       paginate: jest.fn().mockResolvedValue([]),
       rest: {
-        pulls: {get, createReview, listReviews: {}, dismissReview: jest.fn().mockResolvedValue({})},
+        pulls: {get, createReview, listFiles: {}, listReviews: {}, dismissReview: jest.fn().mockResolvedValue({})},
+        repos: {createCommitStatus},
       },
     },
   };
@@ -94,8 +99,8 @@ describe("terminal review outcomes", () => {
     "provider timeout",
     "codex subscription quota exhausted. Re-request with /robin after recovery.",
     "antigravity subscription rate limit reached. Re-request with /robin after recovery.",
-  ])("posts an explicit incomplete receipt for %s and fails the job", async (message) => {
-    const {octokit, createReview} = mockOctokit();
+  ])("posts an explicit incomplete receipt and failure commit status for %s", async (message) => {
+    const {octokit, createReview, createCommitStatus} = mockOctokit();
 
     const posted = await handleReviewFailure({
       octokit,
@@ -113,6 +118,15 @@ describe("terminal review outcomes", () => {
       outcome: "incomplete",
       head: HEAD,
       counts: {high: 0, medium: 0, low: 0, suggestions: 0},
+    });
+    expect(createCommitStatus).toHaveBeenCalledWith({
+      owner: "o",
+      repo: "r",
+      sha: HEAD,
+      state: "failure",
+      context: ROBIN_STATUS_CONTEXT,
+      description: message,
+      target_url: "https://gh/r/1#pullrequestreview-99",
     });
     expect(setFailed).toHaveBeenCalledWith(message);
     expect(outputs(setOutput)).toMatchObject({outcome: "incomplete", head: HEAD, "review-id": "99", high: "0"});
@@ -166,8 +180,8 @@ describe("terminal review outcomes", () => {
     expect(outputs(setOutput)).toMatchObject({outcome: "incomplete", head: HEAD, "review-id": ""});
   });
 
-  it("posts a head-bound skipped receipt for a head with nothing reviewable", async () => {
-    const {octokit, createReview} = mockOctokit();
+  it("posts a head-bound skipped receipt and success commit status for a head with nothing reviewable", async () => {
+    const {octokit, createReview, createCommitStatus} = mockOctokit();
 
     await postSkippedReceipt(octokit, target, "only whitespace changed.");
 
@@ -179,7 +193,46 @@ describe("terminal review outcomes", () => {
       head: HEAD,
       counts: {high: 0, medium: 0, low: 0, suggestions: 0},
     });
+    expect(createCommitStatus).toHaveBeenCalledWith({
+      owner: "o",
+      repo: "r",
+      sha: HEAD,
+      state: "success",
+      context: ROBIN_STATUS_CONTEXT,
+      description: "Nothing to review: only whitespace changed.",
+      target_url: "https://gh/r/1#pullrequestreview-99",
+    });
     expect(outputs(setOutput)).toMatchObject({outcome: "skipped", head: HEAD});
     expect(warning).not.toHaveBeenCalled();
+  });
+
+  it("posts a success commit status on completed review and degrades gracefully on 403", async () => {
+    const {octokit, createCommitStatus} = mockOctokit();
+    const findings = {
+      summary: "Looks good",
+      high: [{severity: "high" as const, category: "bug", description: "issue", recommendation: "fix it"}],
+      medium: [],
+      low: [],
+      suggestions: [],
+      rawResponse: "",
+    };
+
+    const posted = await postReviewedReceipt(octokit, target, findings, 25);
+
+    expect(posted.id).toBe(99);
+    expect(createCommitStatus).toHaveBeenCalledWith({
+      owner: "o",
+      repo: "r",
+      sha: HEAD,
+      state: "success",
+      context: ROBIN_STATUS_CONTEXT,
+      description: "Review complete: 1 High, 0 Medium, 0 Low",
+      target_url: "https://gh/r/1#pullrequestreview-99",
+    });
+    expect(outputs(setOutput)).toMatchObject({outcome: "reviewed", head: HEAD, high: "1"});
+
+    createCommitStatus.mockRejectedValueOnce(Object.assign(new Error("Forbidden"), {status: 403}));
+    await expect(postReviewedReceipt(octokit, target, findings, 25)).resolves.toMatchObject({id: 99});
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("Could not post Robin commit status (success)"));
   });
 });

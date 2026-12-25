@@ -56,8 +56,7 @@ const SUBSCRIPTION_SEATS: ReadonlyMap<string, SubscriptionSeat> = new Map(
 // DeepSeek is the one API-billed exception to subscription-only seats.
 const DEPLOY_SEAT = "deepseek-v4.1-flash-deploy";
 const DEPLOY_SCRIPT = join(__dirname, "../scripts/deploy-completion.py");
-const DEPLOY_RECEIPT = {provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214"} as const;
-const DEPLOY_EFFORTS: ReadonlySet<string> = new Set<ReasoningEffort>(["high", "medium"]);
+const DEPLOY_RECEIPT = {provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214", effort: "high"} as const;
 export const LOCAL_AGENT_COMPLETION_CONTRACT = [
   "Act as a stateless model completion, not an autonomous coding agent.",
   "Do not call tools, run commands, read files, browse, or inspect any repository.",
@@ -69,11 +68,6 @@ function deployErrorFromStderr(
   error: { killed?: boolean; signal?: NodeJS.Signals | null },
   timeoutSeconds?: string
 ): Error {
-  const line = stderr
-    .split("\n")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith("Robin Deploy completion failed:"));
-  if (line) return new Error(line);
   if (error.killed || error.signal === "SIGTERM" || error.signal === "SIGKILL") {
     return new Error(
       timeoutSeconds
@@ -81,6 +75,11 @@ function deployErrorFromStderr(
         : "Robin Deploy completion failed: process was terminated."
     );
   }
+  const line = stderr
+    .split("\n")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith("Robin Deploy completion failed:"));
+  if (line) return new Error(line);
   return new Error("Robin Deploy completion failed: unexpected completion script error.");
 }
 
@@ -410,8 +409,7 @@ export class LLMClient {
         const result = JSON.parse(stdout) as ChatCompletionResult;
         const receipt = result.provenance;
         if (!result.content?.trim() || result.model !== this.model || !result.callId || !receipt ||
-            Object.entries(DEPLOY_RECEIPT).some(([key, value]) => receipt[key as keyof typeof DEPLOY_RECEIPT] !== value) ||
-            !DEPLOY_EFFORTS.has(receipt.effort)) {
+            Object.entries(DEPLOY_RECEIPT).some(([key, value]) => receipt[key as keyof typeof DEPLOY_RECEIPT] !== value)) {
           throw new Error("Invalid native completion receipt");
         }
         return result;

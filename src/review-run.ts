@@ -2,6 +2,7 @@ import * as core from "@actions/core";
 import { GitHubReviewer, PostedReview } from "./github-reviewer";
 import { validateExpectedHeadSha } from "./events";
 import { OutcomeCounts, ReviewOutcome, ZERO_COUNTS } from "./outcome";
+import { StructuredReview } from "./review-parser";
 
 /**
  * Terminal-outcome orchestration, extracted from `src/main.ts` because that
@@ -145,14 +146,52 @@ async function writeFailureSummary(
   }
 }
 
-/** Post the head-bound incomplete receipt, write the job summary, then fail the job. */
+function workflowRunUrl(): string | undefined {
+  const { GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+  if (!GITHUB_SERVER_URL || !GITHUB_REPOSITORY || !GITHUB_RUN_ID) return undefined;
+  return `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+}
+
+export function formatReviewStatusDescription(counts: OutcomeCounts): string {
+  const total = counts.high + counts.medium + counts.low;
+  if (total === 0) {
+    return counts.suggestions > 0
+      ? `Review complete: no issues found (${counts.suggestions} suggestion${counts.suggestions === 1 ? "" : "s"})`
+      : "Review complete: no issues found";
+  }
+  return `Review complete: ${counts.high} High, ${counts.medium} Medium, ${counts.low} Low`;
+}
+
+/** Post the completed review, emit outputs, and publish a passing commit status. */
+export async function postReviewedReceipt(
+  octokit: any,
+  target: ReviewTarget,
+  findings: StructuredReview,
+  maxComments: number
+): Promise<PostedReview> {
+  const reviewer = new GitHubReviewer(octokit, maxComments);
+  const posted = await reviewer.postReview(target.owner, target.repo, target.pullNumber, findings, target.headSha);
+  setPostedOutputs("reviewed", target.headSha, posted);
+  await reviewer.postCommitStatus(
+    target.owner,
+    target.repo,
+    target.headSha,
+    "success",
+    formatReviewStatusDescription(posted.counts),
+    posted.url
+  );
+  return posted;
+}
+
+/** Post the head-bound incomplete receipt, commit status, job summary, then fail the job. */
 export async function handleReviewFailure(failure: ReviewFailure): Promise<PostedReview | undefined> {
   const {octokit, target, message, command} = failure;
   let posted: PostedReview | undefined;
 
   if (octokit && target && command === "review") {
+    const reviewer = new GitHubReviewer(octokit);
     try {
-      posted = await new GitHubReviewer(octokit).postFailureReview(
+      posted = await reviewer.postFailureReview(
         target.owner,
         target.repo,
         target.pullNumber,
@@ -161,11 +200,27 @@ export async function handleReviewFailure(failure: ReviewFailure): Promise<Poste
       );
       setPostedOutputs("incomplete", target.headSha, posted);
     } catch (reviewError) {
+      await reviewer.postCommitStatus(
+        target.owner,
+        target.repo,
+        target.headSha,
+        "failure",
+        message,
+        workflowRunUrl()
+      );
       await writeFailureSummary(target, message);
       core.setFailed(`Could not post incomplete review: ${reviewError}`);
       setTerminalOutputs({outcome: "incomplete", head: target.headSha, counts: ZERO_COUNTS});
       return undefined;
     }
+    await reviewer.postCommitStatus(
+      target.owner,
+      target.repo,
+      target.headSha,
+      "failure",
+      message,
+      posted.url || workflowRunUrl()
+    );
   }
 
   await writeFailureSummary(target, message, posted?.url);
@@ -183,17 +238,28 @@ export async function postSkippedReceipt(
   target: ReviewTarget,
   reason: string
 ): Promise<void> {
+  const reviewer = new GitHubReviewer(octokit);
+  let postedUrl: string | undefined;
   try {
-    const posted = await new GitHubReviewer(octokit).postSkippedReview(
+    const posted = await reviewer.postSkippedReview(
       target.owner,
       target.repo,
       target.pullNumber,
       target.headSha,
       reason
     );
+    postedUrl = posted.url;
     setPostedOutputs("skipped", target.headSha, posted);
   } catch (error) {
     core.warning(`Could not post skipped receipt: ${error}`);
     setTerminalOutputs({outcome: "skipped", head: target.headSha, counts: ZERO_COUNTS});
   }
+  await reviewer.postCommitStatus(
+    target.owner,
+    target.repo,
+    target.headSha,
+    "success",
+    `Nothing to review: ${reason}`,
+    postedUrl || workflowRunUrl()
+  );
 }

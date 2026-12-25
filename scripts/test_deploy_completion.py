@@ -62,7 +62,7 @@ class DeployCompletionTest(unittest.TestCase):
     def run_completion(self, prompt="prompt"):
         return completion.complete(prompt, 30, key=self.key, url=self.url)
 
-    def test_returns_api_billed_receipt_with_pinned_model_and_effort(self):
+    def test_returns_api_billed_receipt_with_pinned_model_effort_and_thinking_cap(self):
         result = self.run_completion()
         self.assertEqual(result["content"], "clean")
         self.assertEqual(result["model"], "deepseek-v4.1-flash-deploy")
@@ -70,69 +70,59 @@ class DeployCompletionTest(unittest.TestCase):
         self.assertEqual(result["usage"]["inputTokens"], 7)
         auth, body = Handler.seen[0]
         self.assertEqual(auth, "Bearer secret-key")
-        self.assertEqual((body["model"], body["reasoning_effort"]), (completion.MODEL, "high"))
+        self.assertEqual(
+            (body["model"], body["reasoning_effort"], body["max_tokens"], body["max_thinking_tokens"]),
+            (completion.MODEL, "high", 32768, 16384),
+        )
         self.assertNotIn("tools", body)
         self.assertNotIn("secret-key", json.dumps(result))
 
-    def test_retries_once_at_medium_effort_when_high_exhausts_length_or_returns_empty(self):
-        for first in (
-            reply(content="", finish="length", usage={"prompt_tokens": 10, "completion_tokens": 32768,
-                                                      "completion_tokens_details": {"reasoning_tokens": 32768}}),
-            reply(content="   ", finish="stop"),
-        ):
-            Handler.seen = []
-            Handler.replies = [
-                first,
-                reply(content='{"summary":"ok"}', finish="stop",
-                      usage={"prompt_tokens": 10, "completion_tokens": 42,
-                             "completion_tokens_details": {"reasoning_tokens": 30},
-                             "prompt_tokens_details": {"cached_tokens": 4}}),
-            ]
-            result = self.run_completion()
-            self.assertEqual(result["content"], '{"summary":"ok"}')
-            self.assertEqual(result["provenance"]["effort"], "medium")
-            self.assertEqual(result["usage"]["outputTokens"], 42)
-            self.assertEqual(result["usage"]["reasoningOutputTokens"], 30)
-            self.assertEqual(result["usage"]["cachedInputTokens"], 4)
-            self.assertEqual([body["reasoning_effort"] for _, body in Handler.seen], ["high", "medium"])
+    def test_reads_nested_reasoning_and_cached_token_counts(self):
+        Handler.reply = reply(
+            content='{"summary":"ok"}',
+            finish="stop",
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 42,
+                "completion_tokens_details": {"reasoning_tokens": 30},
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
+        )
+        result = self.run_completion()
+        self.assertEqual(result["usage"]["outputTokens"], 42)
+        self.assertEqual(result["usage"]["reasoningOutputTokens"], 30)
+        self.assertEqual(result["usage"]["cachedInputTokens"], 4)
 
     def test_includes_diagnostic_metadata_without_leaking_prompt_content_or_key(self):
-        Handler.replies = [
-            reply(content="partial-high-content", finish="length",
-                  usage={"prompt_tokens": 10, "completion_tokens": 32768,
-                         "completion_tokens_details": {"reasoning_tokens": 32700}}),
-            reply(content="partial-medium-content", finish="length",
-                  usage={"prompt_tokens": 10, "completion_tokens": 32768,
-                         "completion_tokens_details": {"reasoning_tokens": 32600}}),
-        ]
+        Handler.reply = reply(
+            content="partial-high-content",
+            finish="length",
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 32768,
+                "completion_tokens_details": {"reasoning_tokens": 16384},
+            },
+        )
         with self.assertRaises(completion.CompletionError) as raised:
             self.run_completion(prompt="TOP_SECRET_PROMPT_TEXT")
         message = str(raised.exception)
         self.assertIn(f"model='{completion.MODEL}'", message)
-        self.assertIn("effort=medium", message)
+        self.assertIn("effort=high", message)
         self.assertIn("finish_reason='length'", message)
-        self.assertIn(f"content_len={len('partial-medium-content')}", message)
+        self.assertIn(f"content_len={len('partial-high-content')}", message)
         self.assertIn("completion_tokens=32768", message)
-        self.assertIn("reasoning_tokens=32600", message)
-        for forbidden in ("secret-key", "TOP_SECRET_PROMPT_TEXT", "partial-high-content", "partial-medium-content"):
+        self.assertIn("reasoning_tokens=16384", message)
+        for forbidden in ("secret-key", "TOP_SECRET_PROMPT_TEXT", "partial-high-content"):
             self.assertNotIn(forbidden, message)
-        self.assertEqual([body["reasoning_effort"] for _, body in Handler.seen], ["high", "medium"])
+        self.assertEqual(len(Handler.seen), 1)
 
-    def test_rejects_substituted_model_and_tool_calls_without_retrying(self):
-        for bad in (reply(model="other"), reply(tool_calls=[{"id": "t"}])):
+    def test_rejects_substituted_model_tool_calls_truncation_and_empty_without_retrying(self):
+        for bad in (reply(model="other"), reply(tool_calls=[{"id": "t"}]), reply(finish="length"), reply(content=" ")):
             Handler.seen = []
             Handler.reply = bad
             with self.assertRaises(completion.CompletionError):
                 self.run_completion()
             self.assertEqual(len(Handler.seen), 1)
-
-    def test_rejects_truncation_and_empty_when_retry_also_fails(self):
-        for bad in (reply(finish="length"), reply(content=" ")):
-            Handler.seen = []
-            Handler.reply = bad
-            with self.assertRaises(completion.CompletionError):
-                self.run_completion()
-            self.assertEqual(len(Handler.seen), 2)
 
     def test_http_errors_do_not_echo_the_response_or_key(self):
         Handler.status, Handler.reply = 402, {"error": "secret-key insufficient balance"}

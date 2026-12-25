@@ -1,4 +1,5 @@
 import * as core from "@actions/core";
+import { appendFile } from "node:fs/promises";
 import { GitHubReviewer, PostedReview } from "./github-reviewer";
 import { validateExpectedHeadSha } from "./events";
 import { OutcomeCounts, ReviewOutcome, ZERO_COUNTS } from "./outcome";
@@ -124,9 +125,12 @@ async function writeFailureSummary(
   message: string,
   reviewUrl?: string
 ): Promise<void> {
-  if (!process.env.GITHUB_STEP_SUMMARY) return;
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+  if (!summaryPath) return;
   try {
     const lines = [
+      "## Robin Review Failed",
+      "",
       target ? `**PR:** #${target.pullNumber} (\`${target.headSha.slice(0, 7)}\`)` : undefined,
       reviewUrl ? `**Review:** ${reviewUrl}` : undefined,
       "",
@@ -136,11 +140,9 @@ async function writeFailureSummary(
       "```",
       "",
       "Comment `/robin` on the PR to retry.",
+      "",
     ].filter((line): line is string => line !== undefined);
-    await core.summary
-      .addHeading("Robin Review Failed", 2)
-      .addRaw(lines.join("\n") + "\n")
-      .write();
+    await appendFile(summaryPath, lines.join("\n"), "utf8");
   } catch (error) {
     core.warning(`Could not write GitHub Actions failure summary: ${error}`);
   }

@@ -4732,6 +4732,7 @@ exports.postReviewedReceipt = postReviewedReceipt;
 exports.handleReviewFailure = handleReviewFailure;
 exports.postSkippedReceipt = postSkippedReceipt;
 const core = __importStar(__nccwpck_require__(7484));
+const promises_1 = __nccwpck_require__(1455);
 const github_reviewer_1 = __nccwpck_require__(268);
 const events_1 = __nccwpck_require__(6420);
 const outcome_1 = __nccwpck_require__(2513);
@@ -4802,10 +4803,13 @@ async function resolveReviewTarget(octokit, owner, repo, prNumber, expectedHeadS
     };
 }
 async function writeFailureSummary(target, message, reviewUrl) {
-    if (!process.env.GITHUB_STEP_SUMMARY)
+    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+    if (!summaryPath)
         return;
     try {
         const lines = [
+            "## Robin Review Failed",
+            "",
             target ? `**PR:** #${target.pullNumber} (\`${target.headSha.slice(0, 7)}\`)` : undefined,
             reviewUrl ? `**Review:** ${reviewUrl}` : undefined,
             "",
@@ -4815,11 +4819,9 @@ async function writeFailureSummary(target, message, reviewUrl) {
             "```",
             "",
             "Comment `/robin` on the PR to retry.",
+            "",
         ].filter((line) => line !== undefined);
-        await core.summary
-            .addHeading("Robin Review Failed", 2)
-            .addRaw(lines.join("\n") + "\n")
-            .write();
+        await (0, promises_1.appendFile)(summaryPath, lines.join("\n"), "utf8");
     }
     catch (error) {
         core.warning(`Could not write GitHub Actions failure summary: ${error}`);

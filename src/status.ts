@@ -14,7 +14,8 @@ export const statusLine = {
   reviewed: (head: string, counts: OutcomeCounts, url: string) =>
     `${prefix} :white_check_mark: reviewed ${short(head)}: ${counts.high} High, ${counts.medium} Medium, ${counts.low} Low · [review](${url}). Advisory; comment \`/robin\` to review again.`,
   skipped: (head: string, reason: string) => `${prefix} :white_check_mark: nothing to review at ${short(head)}: ${oneLine(reason)}`,
-  failed: (head: string, reason: string) => `${prefix} :warning: could not finish ${short(head)}: ${oneLine(reason).replace(/\.$/, "")}. Comment \`/robin\` to retry.`,
+  failed: (head: string, reason: string, url?: string) =>
+    `${prefix} :warning: could not finish ${short(head)}: ${oneLine(reason).replace(/\.$/, "")}${url ? ` · [details](${url})` : ""}. Comment \`/robin\` to retry.`,
   interrupted: (head: string) => `${prefix} :warning: interrupted at ${short(head)} (cancelled or timed out). Comment \`/robin\` to retry.`,
   summarizing: (head: string) => `${prefix} :hourglass_flowing_sand: summarizing ${short(head)}`,
   summarized: (head: string) => `${prefix} :white_check_mark: summary of ${short(head)} posted below.`,

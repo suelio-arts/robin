@@ -118,13 +118,41 @@ export interface ReviewFailure {
   command: "review" | "summary";
 }
 
-/** Post the head-bound incomplete receipt, then fail the job. */
-export async function handleReviewFailure(failure: ReviewFailure): Promise<void> {
+async function writeFailureSummary(
+  target: ReviewTarget | undefined,
+  message: string,
+  reviewUrl?: string
+): Promise<void> {
+  if (!process.env.GITHUB_STEP_SUMMARY) return;
+  try {
+    const lines = [
+      target ? `**PR:** #${target.pullNumber} (\`${target.headSha.slice(0, 7)}\`)` : undefined,
+      reviewUrl ? `**Review:** ${reviewUrl}` : undefined,
+      "",
+      "**Cause:**",
+      "```text",
+      message,
+      "```",
+      "",
+      "Comment `/robin` on the PR to retry.",
+    ].filter((line): line is string => line !== undefined);
+    await core.summary
+      .addHeading("Robin Review Failed", 2)
+      .addRaw(lines.join("\n") + "\n")
+      .write();
+  } catch (error) {
+    core.warning(`Could not write GitHub Actions failure summary: ${error}`);
+  }
+}
+
+/** Post the head-bound incomplete receipt, write the job summary, then fail the job. */
+export async function handleReviewFailure(failure: ReviewFailure): Promise<PostedReview | undefined> {
   const {octokit, target, message, command} = failure;
+  let posted: PostedReview | undefined;
 
   if (octokit && target && command === "review") {
     try {
-      const posted = await new GitHubReviewer(octokit).postFailureReview(
+      posted = await new GitHubReviewer(octokit).postFailureReview(
         target.owner,
         target.repo,
         target.pullNumber,
@@ -133,13 +161,16 @@ export async function handleReviewFailure(failure: ReviewFailure): Promise<void>
       );
       setPostedOutputs("incomplete", target.headSha, posted);
     } catch (reviewError) {
+      await writeFailureSummary(target, message);
       core.setFailed(`Could not post incomplete review: ${reviewError}`);
       setTerminalOutputs({outcome: "incomplete", head: target.headSha, counts: ZERO_COUNTS});
-      return;
+      return undefined;
     }
   }
 
+  await writeFailureSummary(target, message, posted?.url);
   core.setFailed(message);
+  return posted;
 }
 
 /**

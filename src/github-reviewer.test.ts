@@ -79,6 +79,8 @@ describe("GitHubReviewer", () => {
       event: "COMMENT",
       body: expect.stringContaining("provider timeout"),
     }));
+    expect(createReview.mock.calls[0][0].body).toContain("Review Failed");
+    expect(createReview.mock.calls[0][0].body).toContain("> [!CAUTION]");
     expect(createReview.mock.calls[0][0].body).toContain("was not reviewed");
     // The receipt must name the head it failed on; a consumer cannot otherwise
     // tell "incomplete at H" from "incomplete at some earlier head".

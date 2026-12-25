@@ -308,13 +308,13 @@ async function run(): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     onJobCancelled = undefined;
-    if (showStatus && target) await showStatus(statusLine.failed(target.headSha, message));
-    await handleReviewFailure({
+    const posted = await handleReviewFailure({
       octokit,
       target,
       message,
       command: statusCommand,
     });
+    if (showStatus && target) await showStatus(statusLine.failed(target.headSha, message, posted?.url));
   }
 }
 

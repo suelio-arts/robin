@@ -37,11 +37,15 @@ export class GitHubReviewer {
       commit_id: headSha,
       body: appendOutcomeMarker(
         [
-          "## " + ROBIN_SIGNATURE,
+          `## ${ROBIN_SIGNATURE} — :x: Review Failed`,
           "",
-          "Robin could not complete this review. This head was not reviewed.",
+          "> [!CAUTION]",
+          `> **Robin could not complete this review for \`${headSha.slice(0, 7)}\`. This head was not reviewed.**`,
           "",
-          `\`${message}\``,
+          "**Cause:**",
+          "```text",
+          message,
+          "```",
           "",
           "Comment `/robin` to retry.",
         ].join("\n"),

@@ -126,9 +126,54 @@ describe("LLMClient", () => {
     expect(mock.mock.calls[0][1][0]).toBe(join(__dirname, "../scripts", "deploy-completion.py"));
     expect(mock.mock.calls[0][2].env).toEqual({HOME: EXPECTED_HOME, PATH: "/usr/bin:/bin"});
     expect(client.getMetrics()).toEqual(expect.objectContaining({calls: 1, inputTokens: 10, outputTokens: 3}));
-    mock.mockImplementation((_file, _args, _options, callback: Callback) => callback(null, JSON.stringify({...result,
-      provenance: {...result.provenance, auth: "subscription"}}), ""));
-    await expect(client.chatCompletion("system", "user")).rejects.toThrow("Invalid native completion receipt");
+    const mediumResult = {...result, provenance: {...result.provenance, effort: "medium"}};
+    mock.mockImplementation((_file, _args, _options, callback: Callback) => callback(null, JSON.stringify(mediumResult), ""));
+    expect(await client.chatCompletion("system", "user")).toEqual(mediumResult);
+    for (const badProvenance of [
+      {...result.provenance, auth: "subscription"},
+      {...result.provenance, effort: "low"},
+    ]) {
+      mock.mockImplementation((_file, _args, _options, callback: Callback) => callback(null, JSON.stringify({...result,
+        provenance: badProvenance}), ""));
+      await expect(client.chatCompletion("system", "user")).rejects.toThrow("Invalid native completion receipt");
+    }
+  });
+
+  it("surfaces the clean Deploy stderr reason instead of raw command or temp prompt paths", async () => {
+    const cleanReason = "Robin Deploy completion failed: Deploy API did not finish a nonempty text completion from the requested model (model='deepseek-ai/deepseek-v4.1-flash-1214', effort=medium, finish_reason='length', content_len=0, completion_tokens=32768, reasoning_tokens=32768)";
+    mock.mockReset();
+    mock.mockImplementation((_file, _args, _options, callback: Callback) =>
+      callback(
+        new Error("Command failed: /usr/bin/python3 /home/rolly/scripts/deploy-completion.py /tmp/robin-agent-abc/prompt.md 180\n" + cleanReason),
+        "",
+        `${cleanReason}\n`
+      ));
+    const client = new LLMClient("rolly-agent", "", "deepseek-v4.1-flash-deploy", undefined, 180000);
+    await expect(client.chatCompletion("system", "user")).rejects.toThrow(cleanReason);
+    try {
+      await client.chatCompletion("system", "user");
+    } catch (error) {
+      const msg = (error as Error).message;
+      expect(msg).toBe(cleanReason);
+      expect(msg).not.toContain("Command failed:");
+      expect(msg).not.toContain("prompt.md");
+    }
+
+    mock.mockImplementation((_file, _args, _options, callback: Callback) =>
+      callback(
+        Object.assign(new Error("Command failed: /usr/bin/python3 .../prompt.md 180"), {killed: true, signal: "SIGTERM"}),
+        "",
+        ""
+      ));
+    await expect(client.chatCompletion("system", "user")).rejects.toThrow(
+      "Robin Deploy completion failed: timed out after 180 seconds."
+    );
+
+    mock.mockImplementation((_file, _args, _options, callback: Callback) =>
+      callback(new Error("Command failed: /usr/bin/python3 /tmp/robin-agent-xyz/prompt.md 180"), "", "Traceback: secret\n"));
+    await expect(client.chatCompletion("system", "user")).rejects.toThrow(
+      "Robin Deploy completion failed: unexpected completion script error."
+    );
   });
 
   it("confines local agents to the supplied completion evidence", () => {

@@ -1,4 +1,7 @@
 import * as core from "@actions/core";
+import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
 import { parseOutcomeMarker } from "./outcome";
 import {
   ReviewTarget,
@@ -94,13 +97,14 @@ describe("terminal review outcomes", () => {
   ])("posts an explicit incomplete receipt for %s and fails the job", async (message) => {
     const {octokit, createReview} = mockOctokit();
 
-    await handleReviewFailure({
+    const posted = await handleReviewFailure({
       octokit,
       target,
       message,
       command: "review",
     });
 
+    expect(posted).toEqual({id: 99, url: "https://gh/r/1#pullrequestreview-99", counts: {high: 0, medium: 0, low: 0, suggestions: 0}});
     expect(createReview).toHaveBeenCalledTimes(1);
     const body = createReview.mock.calls[0][0].body;
     expect(body).toContain(message);
@@ -112,6 +116,29 @@ describe("terminal review outcomes", () => {
     });
     expect(setFailed).toHaveBeenCalledWith(message);
     expect(outputs(setOutput)).toMatchObject({outcome: "incomplete", head: HEAD, "review-id": "99", high: "0"});
+  });
+
+  it("writes a prominent GitHub Actions job summary on failure when GITHUB_STEP_SUMMARY is set", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "robin-summary-"));
+    const summaryFile = join(dir, "summary.md");
+    await writeFile(summaryFile, "");
+    const prior = process.env.GITHUB_STEP_SUMMARY;
+    process.env.GITHUB_STEP_SUMMARY = summaryFile;
+    try {
+      const {octokit} = mockOctokit();
+      const reason = "Robin Deploy completion failed: Deploy API did not finish a nonempty text completion from the requested model";
+      await handleReviewFailure({octokit, target, message: reason, command: "review"});
+      const summary = await readFile(summaryFile, "utf8");
+      expect(summary).toContain("Robin Review Failed");
+      expect(summary).toContain(`#${target.pullNumber}`);
+      expect(summary).toContain("https://gh/r/1#pullrequestreview-99");
+      expect(summary).toContain(reason);
+      expect(setFailed).toHaveBeenCalledWith(reason);
+    } finally {
+      if (prior === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+      else process.env.GITHUB_STEP_SUMMARY = prior;
+      await rm(dir, {recursive: true, force: true});
+    }
   });
 
   it("posts nothing when no validated target exists", async () => {

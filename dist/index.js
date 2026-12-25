@@ -1187,11 +1187,15 @@ class GitHubReviewer {
             event: "COMMENT",
             commit_id: headSha,
             body: (0, outcome_1.appendOutcomeMarker)([
-                "## " + exports.ROBIN_SIGNATURE,
+                `## ${exports.ROBIN_SIGNATURE} — :x: Review Failed`,
                 "",
-                "Robin could not complete this review. This head was not reviewed.",
+                "> [!CAUTION]",
+                `> **Robin could not complete this review for \`${headSha.slice(0, 7)}\`. This head was not reviewed.**`,
                 "",
-                `\`${message}\``,
+                "**Cause:**",
+                "```text",
+                message,
+                "```",
                 "",
                 "Comment `/robin` to retry.",
             ].join("\n"), "incomplete", headSha, outcome_1.ZERO_COUNTS),
@@ -2118,19 +2122,37 @@ const SEAT_EFFORTS = ["low", "medium", "high"];
 const SUBSCRIPTION_SEATS = new Map(Object.entries(SUBSCRIPTION_FAMILIES).flatMap(([family, seat]) => SEAT_EFFORTS.map((effort) => [`${family}-${effort}-subscription`, { ...seat, effort }])));
 // DeepSeek is the one API-billed exception to subscription-only seats.
 const DEPLOY_SEAT = "deepseek-v4.1-flash-deploy";
-const DEPLOY_RECEIPT = { provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214", effort: "high" };
+const DEPLOY_SCRIPT = (0, path_1.join)(__dirname, "../scripts/deploy-completion.py");
+const DEPLOY_RECEIPT = { provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214" };
+const DEPLOY_EFFORTS = new Set(["high", "medium"]);
 exports.LOCAL_AGENT_COMPLETION_CONTRACT = [
     "Act as a stateless model completion, not an autonomous coding agent.",
     "Do not call tools, run commands, read files, browse, or inspect any repository.",
     "Use only the evidence supplied in this prompt and return the requested response immediately.",
 ].join(" ");
+function deployErrorFromStderr(stderr, error, timeoutSeconds) {
+    const line = stderr
+        .split("\n")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith("Robin Deploy completion failed:"));
+    if (line)
+        return new Error(line);
+    if (error.killed || error.signal === "SIGTERM" || error.signal === "SIGKILL") {
+        return new Error(timeoutSeconds
+            ? `Robin Deploy completion failed: timed out after ${timeoutSeconds} seconds.`
+            : "Robin Deploy completion failed: process was terminated.");
+    }
+    return new Error("Robin Deploy completion failed: unexpected completion script error.");
+}
 function runFile(file, args, options) {
     return new Promise((resolve, reject) => {
         (0, child_process_1.execFile)(file, args, options, (error, stdout, stderr) => error
             ? reject((0, subscription_limit_1.subscriptionLimitFromStderr)(String(stderr)) ||
-                (file === DARMA && /: timed out\s*$/.test(String(stderr))
-                    ? new Error(`Subscription model call timed out after ${args[args.indexOf("--timeout") + 1]} seconds.`)
-                    : error))
+                (args[0] === DEPLOY_SCRIPT
+                    ? deployErrorFromStderr(String(stderr), error, args[2])
+                    : file === DARMA && /: timed out\s*$/.test(String(stderr))
+                        ? new Error(`Subscription model call timed out after ${args[args.indexOf("--timeout") + 1]} seconds.`)
+                        : error))
             : resolve(String(stdout)));
     });
 }
@@ -2343,12 +2365,13 @@ class LLMClient {
             const baseSeat = SUBSCRIPTION_SEATS.get(this.model);
             if (!baseSeat) {
                 const stdout = await runFile("/usr/bin/python3", [
-                    (0, path_1.join)(__dirname, "../scripts/deploy-completion.py"), prompt, String(timeoutSeconds),
+                    DEPLOY_SCRIPT, prompt, String(timeoutSeconds),
                 ], { timeout: this.timeoutMs + 6000, maxBuffer: 10 * 1024 * 1024, env: { HOME, PATH: "/usr/bin:/bin" } });
                 const result = JSON.parse(stdout);
                 const receipt = result.provenance;
                 if (!result.content?.trim() || result.model !== this.model || !result.callId || !receipt ||
-                    Object.entries(DEPLOY_RECEIPT).some(([key, value]) => receipt[key] !== value)) {
+                    Object.entries(DEPLOY_RECEIPT).some(([key, value]) => receipt[key] !== value) ||
+                    !DEPLOY_EFFORTS.has(receipt.effort)) {
                     throw new Error("Invalid native completion receipt");
                 }
                 return result;
@@ -2979,14 +3002,14 @@ async function run() {
     catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         onJobCancelled = undefined;
-        if (showStatus && target)
-            await showStatus(status_1.statusLine.failed(target.headSha, message));
-        await (0, review_run_1.handleReviewFailure)({
+        const posted = await (0, review_run_1.handleReviewFailure)({
             octokit,
             target,
             message,
             command: statusCommand,
         });
+        if (showStatus && target)
+            await showStatus(status_1.statusLine.failed(target.headSha, message, posted?.url));
     }
 }
 async function addEyesReaction(octokit, owner, repo, commentId) {
@@ -4750,21 +4773,49 @@ async function resolveReviewTarget(octokit, owner, repo, prNumber, expectedHeadS
         baseSha: pullRequest.base.sha,
     };
 }
-/** Post the head-bound incomplete receipt, then fail the job. */
+async function writeFailureSummary(target, message, reviewUrl) {
+    if (!process.env.GITHUB_STEP_SUMMARY)
+        return;
+    try {
+        const lines = [
+            target ? `**PR:** #${target.pullNumber} (\`${target.headSha.slice(0, 7)}\`)` : undefined,
+            reviewUrl ? `**Review:** ${reviewUrl}` : undefined,
+            "",
+            "**Cause:**",
+            "```text",
+            message,
+            "```",
+            "",
+            "Comment `/robin` on the PR to retry.",
+        ].filter((line) => line !== undefined);
+        await core.summary
+            .addHeading("Robin Review Failed", 2)
+            .addRaw(lines.join("\n") + "\n")
+            .write();
+    }
+    catch (error) {
+        core.warning(`Could not write GitHub Actions failure summary: ${error}`);
+    }
+}
+/** Post the head-bound incomplete receipt, write the job summary, then fail the job. */
 async function handleReviewFailure(failure) {
     const { octokit, target, message, command } = failure;
+    let posted;
     if (octokit && target && command === "review") {
         try {
-            const posted = await new github_reviewer_1.GitHubReviewer(octokit).postFailureReview(target.owner, target.repo, target.pullNumber, message, target.headSha);
+            posted = await new github_reviewer_1.GitHubReviewer(octokit).postFailureReview(target.owner, target.repo, target.pullNumber, message, target.headSha);
             setPostedOutputs("incomplete", target.headSha, posted);
         }
         catch (reviewError) {
+            await writeFailureSummary(target, message);
             core.setFailed(`Could not post incomplete review: ${reviewError}`);
             setTerminalOutputs({ outcome: "incomplete", head: target.headSha, counts: outcome_1.ZERO_COUNTS });
-            return;
+            return undefined;
         }
     }
+    await writeFailureSummary(target, message, posted?.url);
     core.setFailed(message);
+    return posted;
 }
 /**
  * Post the head-bound receipt for a head with nothing reviewable, and emit the
@@ -5013,7 +5064,7 @@ exports.statusLine = {
     running: (head, detail = "") => `${prefix} :hourglass_flowing_sand: reviewing ${short(head)}${detail ? ` · ${oneLine(detail)}` : ""}`,
     reviewed: (head, counts, url) => `${prefix} :white_check_mark: reviewed ${short(head)}: ${counts.high} High, ${counts.medium} Medium, ${counts.low} Low · [review](${url}). Advisory; comment \`/robin\` to review again.`,
     skipped: (head, reason) => `${prefix} :white_check_mark: nothing to review at ${short(head)}: ${oneLine(reason)}`,
-    failed: (head, reason) => `${prefix} :warning: could not finish ${short(head)}: ${oneLine(reason).replace(/\.$/, "")}. Comment \`/robin\` to retry.`,
+    failed: (head, reason, url) => `${prefix} :warning: could not finish ${short(head)}: ${oneLine(reason).replace(/\.$/, "")}${url ? ` · [details](${url})` : ""}. Comment \`/robin\` to retry.`,
     interrupted: (head) => `${prefix} :warning: interrupted at ${short(head)} (cancelled or timed out). Comment \`/robin\` to retry.`,
     summarizing: (head) => `${prefix} :hourglass_flowing_sand: summarizing ${short(head)}`,
     summarized: (head) => `${prefix} :white_check_mark: summary of ${short(head)} posted below.`,

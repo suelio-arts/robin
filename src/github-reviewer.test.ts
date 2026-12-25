@@ -1,4 +1,5 @@
-import { GitHubReviewer } from "./github-reviewer";
+import * as core from "@actions/core";
+import { GitHubReviewer, ROBIN_STATUS_CONTEXT } from "./github-reviewer";
 import { parseOutcomeMarker } from "./outcome";
 
 const HEAD = "a".repeat(40);
@@ -79,6 +80,8 @@ describe("GitHubReviewer", () => {
       event: "COMMENT",
       body: expect.stringContaining("provider timeout"),
     }));
+    expect(createReview.mock.calls[0][0].body).toContain("Review Failed");
+    expect(createReview.mock.calls[0][0].body).toContain("> [!CAUTION]");
     expect(createReview.mock.calls[0][0].body).toContain("was not reviewed");
     // The receipt must name the head it failed on; a consumer cannot otherwise
     // tell "incomplete at H" from "incomplete at some earlier head".
@@ -220,5 +223,39 @@ describe("GitHubReviewer", () => {
     })).toBe(true);
 
     expect(shouldRetryWithoutInlineComments({ status: 403, message: "Forbidden" })).toBe(false);
+  });
+
+  it("posts commit status with truncated single-line description and target_url", async () => {
+    const createCommitStatus = jest.fn().mockResolvedValue({});
+    const octokit = { rest: { repos: { createCommitStatus } } };
+    const longDescription = "x".repeat(200);
+
+    await new GitHubReviewer(octokit as any).postCommitStatus(
+      "o", "r", HEAD, "failure", longDescription, "https://gh/r/1#pullrequestreview-99"
+    );
+
+    expect(createCommitStatus).toHaveBeenCalledWith({
+      owner: "o",
+      repo: "r",
+      sha: HEAD,
+      state: "failure",
+      context: ROBIN_STATUS_CONTEXT,
+      description: `${"x".repeat(139)}…`,
+      target_url: "https://gh/r/1#pullrequestreview-99",
+    });
+    expect(createCommitStatus.mock.calls[0][0].description.length).toBeLessThanOrEqual(140);
+  });
+
+  it("degrades gracefully with a warning when createCommitStatus returns 403", async () => {
+    const warning = jest.spyOn(core, "warning").mockImplementation(() => undefined);
+    const createCommitStatus = jest.fn().mockRejectedValue(Object.assign(new Error("Resource not accessible by integration"), { status: 403 }));
+    const octokit = { rest: { repos: { createCommitStatus } } };
+
+    await expect(
+      new GitHubReviewer(octokit as any).postCommitStatus("o", "r", HEAD, "success", "Review complete")
+    ).resolves.toBeUndefined();
+
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("Could not post Robin commit status (success)"));
+    warning.mockRestore();
   });
 });

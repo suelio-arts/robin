@@ -15,6 +15,7 @@ describe("Robin status region", () => {
   it("names the head, counts and review link, and always offers /robin", () => {
     expect(statusLine.reviewed(HEAD, {high: 1, medium: 2, low: 3, suggestions: 4}, "https://r")).toContain("`aaaaaaa`: 1 High, 2 Medium, 3 Low · [review](https://r)");
     expect(statusLine.failed(HEAD, "provider timeout.\nstack")).toBe("**:bow_and_arrow: Robin:** :warning: could not finish `aaaaaaa`: provider timeout. Comment `/robin` to retry.");
+    expect(statusLine.failed(HEAD, "provider timeout.\nstack", "https://gh/r/1#pullrequestreview-99")).toBe("**:bow_and_arrow: Robin:** :warning: could not finish `aaaaaaa`: provider timeout · [details](https://gh/r/1#pullrequestreview-99). Comment `/robin` to retry.");
     expect(statusLine.interrupted(HEAD)).toContain("/robin");
   });
 

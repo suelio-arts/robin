@@ -55,20 +55,43 @@ const SUBSCRIPTION_SEATS: ReadonlyMap<string, SubscriptionSeat> = new Map(
     SEAT_EFFORTS.map((effort) => [`${family}-${effort}-subscription`, {...seat, effort}] as const)));
 // DeepSeek is the one API-billed exception to subscription-only seats.
 const DEPLOY_SEAT = "deepseek-v4.1-flash-deploy";
-const DEPLOY_RECEIPT = {provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214", effort: "high"};
+const DEPLOY_SCRIPT = join(__dirname, "../scripts/deploy-completion.py");
+const DEPLOY_RECEIPT = {provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214", effort: "high"} as const;
 export const LOCAL_AGENT_COMPLETION_CONTRACT = [
   "Act as a stateless model completion, not an autonomous coding agent.",
   "Do not call tools, run commands, read files, browse, or inspect any repository.",
   "Use only the evidence supplied in this prompt and return the requested response immediately.",
 ].join(" ");
 
+function deployErrorFromStderr(
+  stderr: string,
+  error: { killed?: boolean; signal?: NodeJS.Signals | null },
+  timeoutSeconds?: string
+): Error {
+  if (error.killed || error.signal === "SIGTERM" || error.signal === "SIGKILL") {
+    return new Error(
+      timeoutSeconds
+        ? `Robin Deploy completion failed: timed out after ${timeoutSeconds} seconds.`
+        : "Robin Deploy completion failed: process was terminated."
+    );
+  }
+  const line = stderr
+    .split("\n")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith("Robin Deploy completion failed:"));
+  if (line) return new Error(line);
+  return new Error("Robin Deploy completion failed: unexpected completion script error.");
+}
+
 function runFile(file: string, args: string[], options: { timeout: number; maxBuffer: number; env?: NodeJS.ProcessEnv }): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(file, args, options, (error, stdout, stderr) => error
       ? reject(subscriptionLimitFromStderr(String(stderr)) ||
-        (file === DARMA && /: timed out\s*$/.test(String(stderr))
-          ? new Error(`Subscription model call timed out after ${args[args.indexOf("--timeout") + 1]} seconds.`)
-          : error))
+        (args[0] === DEPLOY_SCRIPT
+          ? deployErrorFromStderr(String(stderr), error, args[2])
+          : file === DARMA && /: timed out\s*$/.test(String(stderr))
+            ? new Error(`Subscription model call timed out after ${args[args.indexOf("--timeout") + 1]} seconds.`)
+            : error))
       : resolve(String(stdout)));
   });
 }
@@ -381,7 +404,7 @@ export class LLMClient {
       const baseSeat = SUBSCRIPTION_SEATS.get(this.model);
       if (!baseSeat) {
         const stdout = await runFile("/usr/bin/python3", [
-          join(__dirname, "../scripts/deploy-completion.py"), prompt, String(timeoutSeconds),
+          DEPLOY_SCRIPT, prompt, String(timeoutSeconds),
         ], {timeout: this.timeoutMs + 6000, maxBuffer: 10 * 1024 * 1024, env: {HOME, PATH: "/usr/bin:/bin"}});
         const result = JSON.parse(stdout) as ChatCompletionResult;
         const receipt = result.provenance;

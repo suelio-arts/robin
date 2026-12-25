@@ -1166,18 +1166,48 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.GitHubReviewer = exports.ROBIN_SIGNATURE = void 0;
+exports.GitHubReviewer = exports.ROBIN_STATUS_CONTEXT = exports.ROBIN_SIGNATURE = void 0;
 exports.formatPriorFindings = formatPriorFindings;
 const core = __importStar(__nccwpck_require__(7484));
 const outcome_1 = __nccwpck_require__(2513);
 /** Marker present in every Robin review body; used to recognize Robin's own reviews. */
 exports.ROBIN_SIGNATURE = ":bow_and_arrow: Robin";
+/** Commit status context shown in the PR Checks tab. */
+exports.ROBIN_STATUS_CONTEXT = "Robin Review";
+const MAX_COMMIT_STATUS_DESCRIPTION = 140;
+function formatStatusDescription(text) {
+    const line = text.split("\n").map((part) => part.trim()).find(Boolean) ?? "";
+    if (line.length <= MAX_COMMIT_STATUS_DESCRIPTION)
+        return line;
+    return `${line.slice(0, MAX_COMMIT_STATUS_DESCRIPTION - 1)}…`;
+}
 class GitHubReviewer {
     octokit;
     maxComments;
     constructor(octokit, maxComments = 25) {
         this.octokit = octokit;
         this.maxComments = Number.isFinite(maxComments) ? Math.max(0, maxComments) : 25;
+    }
+    /**
+     * Post a commit status on the reviewed PR head so success and failure appear
+     * in the PR's Checks tab even when Robin ran via `workflow_dispatch` on `main`.
+     * Best-effort: repos without `statuses: write` log a warning instead of failing.
+     */
+    async postCommitStatus(owner, repo, headSha, state, description, targetUrl) {
+        try {
+            await this.octokit.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state,
+                context: exports.ROBIN_STATUS_CONTEXT,
+                description: formatStatusDescription(description),
+                ...(targetUrl ? { target_url: targetUrl } : {}),
+            });
+        }
+        catch (error) {
+            core.warning(`Could not post Robin commit status (${state}): ${error}`);
+        }
     }
     async postFailureReview(owner, repo, pullNumber, message, headSha) {
         const { data: review } = await this.octokit.rest.pulls.createReview({
@@ -1187,11 +1217,15 @@ class GitHubReviewer {
             event: "COMMENT",
             commit_id: headSha,
             body: (0, outcome_1.appendOutcomeMarker)([
-                "## " + exports.ROBIN_SIGNATURE,
+                `## ${exports.ROBIN_SIGNATURE} — :x: Review Failed`,
                 "",
-                "Robin could not complete this review. This head was not reviewed.",
+                "> [!CAUTION]",
+                `> **Robin could not complete this review for \`${headSha.slice(0, 7)}\`. This head was not reviewed.**`,
                 "",
-                `\`${message}\``,
+                "**Cause:**",
+                "```text",
+                message,
+                "```",
                 "",
                 "Comment `/robin` to retry.",
             ].join("\n"), "incomplete", headSha, outcome_1.ZERO_COUNTS),
@@ -2118,19 +2152,36 @@ const SEAT_EFFORTS = ["low", "medium", "high"];
 const SUBSCRIPTION_SEATS = new Map(Object.entries(SUBSCRIPTION_FAMILIES).flatMap(([family, seat]) => SEAT_EFFORTS.map((effort) => [`${family}-${effort}-subscription`, { ...seat, effort }])));
 // DeepSeek is the one API-billed exception to subscription-only seats.
 const DEPLOY_SEAT = "deepseek-v4.1-flash-deploy";
+const DEPLOY_SCRIPT = (0, path_1.join)(__dirname, "../scripts/deploy-completion.py");
 const DEPLOY_RECEIPT = { provider: "deploy", auth: "api", model: "deepseek-ai/deepseek-v4.1-flash-1214", effort: "high" };
 exports.LOCAL_AGENT_COMPLETION_CONTRACT = [
     "Act as a stateless model completion, not an autonomous coding agent.",
     "Do not call tools, run commands, read files, browse, or inspect any repository.",
     "Use only the evidence supplied in this prompt and return the requested response immediately.",
 ].join(" ");
+function deployErrorFromStderr(stderr, error, timeoutSeconds) {
+    if (error.killed || error.signal === "SIGTERM" || error.signal === "SIGKILL") {
+        return new Error(timeoutSeconds
+            ? `Robin Deploy completion failed: timed out after ${timeoutSeconds} seconds.`
+            : "Robin Deploy completion failed: process was terminated.");
+    }
+    const line = stderr
+        .split("\n")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith("Robin Deploy completion failed:"));
+    if (line)
+        return new Error(line);
+    return new Error("Robin Deploy completion failed: unexpected completion script error.");
+}
 function runFile(file, args, options) {
     return new Promise((resolve, reject) => {
         (0, child_process_1.execFile)(file, args, options, (error, stdout, stderr) => error
             ? reject((0, subscription_limit_1.subscriptionLimitFromStderr)(String(stderr)) ||
-                (file === DARMA && /: timed out\s*$/.test(String(stderr))
-                    ? new Error(`Subscription model call timed out after ${args[args.indexOf("--timeout") + 1]} seconds.`)
-                    : error))
+                (args[0] === DEPLOY_SCRIPT
+                    ? deployErrorFromStderr(String(stderr), error, args[2])
+                    : file === DARMA && /: timed out\s*$/.test(String(stderr))
+                        ? new Error(`Subscription model call timed out after ${args[args.indexOf("--timeout") + 1]} seconds.`)
+                        : error))
             : resolve(String(stdout)));
     });
 }
@@ -2343,7 +2394,7 @@ class LLMClient {
             const baseSeat = SUBSCRIPTION_SEATS.get(this.model);
             if (!baseSeat) {
                 const stdout = await runFile("/usr/bin/python3", [
-                    (0, path_1.join)(__dirname, "../scripts/deploy-completion.py"), prompt, String(timeoutSeconds),
+                    DEPLOY_SCRIPT, prompt, String(timeoutSeconds),
                 ], { timeout: this.timeoutMs + 6000, maxBuffer: 10 * 1024 * 1024, env: { HOME, PATH: "/usr/bin:/bin" } });
                 const result = JSON.parse(stdout);
                 const receipt = result.provenance;
@@ -2968,9 +3019,7 @@ async function run() {
                 timingReceipt,
             ].join("\n");
             core.info(`Found ${findings.high.length} high, ${findings.medium.length} medium, ${findings.low.length} low, ${findings.suggestions.length} suggestions`);
-            const reviewer = new github_reviewer_1.GitHubReviewer(octokit, maxComments);
-            const posted = await reviewer.postReview(owner, repo, prNumber, findings, headSha);
-            (0, review_run_1.setPostedOutputs)("reviewed", headSha, posted);
+            const posted = await (0, review_run_1.postReviewedReceipt)(octokit, reviewTarget, findings, maxComments);
             await show(status_1.statusLine.reviewed(headSha, posted.counts, posted.url));
         }
         onJobCancelled = undefined;
@@ -2979,14 +3028,14 @@ async function run() {
     catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         onJobCancelled = undefined;
-        if (showStatus && target)
-            await showStatus(status_1.statusLine.failed(target.headSha, message));
-        await (0, review_run_1.handleReviewFailure)({
+        const posted = await (0, review_run_1.handleReviewFailure)({
             octokit,
             target,
             message,
             command: statusCommand,
         });
+        if (showStatus && target)
+            await showStatus(status_1.statusLine.failed(target.headSha, message, posted?.url));
     }
 }
 async function addEyesReaction(octokit, owner, repo, commentId) {
@@ -4678,9 +4727,12 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.setTerminalOutputs = setTerminalOutputs;
 exports.setPostedOutputs = setPostedOutputs;
 exports.resolveReviewTarget = resolveReviewTarget;
+exports.formatReviewStatusDescription = formatReviewStatusDescription;
+exports.postReviewedReceipt = postReviewedReceipt;
 exports.handleReviewFailure = handleReviewFailure;
 exports.postSkippedReceipt = postSkippedReceipt;
 const core = __importStar(__nccwpck_require__(7484));
+const promises_1 = __nccwpck_require__(1455);
 const github_reviewer_1 = __nccwpck_require__(268);
 const events_1 = __nccwpck_require__(6420);
 const outcome_1 = __nccwpck_require__(2513);
@@ -4750,21 +4802,76 @@ async function resolveReviewTarget(octokit, owner, repo, prNumber, expectedHeadS
         baseSha: pullRequest.base.sha,
     };
 }
-/** Post the head-bound incomplete receipt, then fail the job. */
+async function writeFailureSummary(target, message, reviewUrl) {
+    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+    if (!summaryPath)
+        return;
+    try {
+        const lines = [
+            "## Robin Review Failed",
+            "",
+            target ? `**PR:** #${target.pullNumber} (\`${target.headSha.slice(0, 7)}\`)` : undefined,
+            reviewUrl ? `**Review:** ${reviewUrl}` : undefined,
+            "",
+            "**Cause:**",
+            "```text",
+            message,
+            "```",
+            "",
+            "Comment `/robin` on the PR to retry.",
+            "",
+        ].filter((line) => line !== undefined);
+        await (0, promises_1.appendFile)(summaryPath, lines.join("\n"), "utf8");
+    }
+    catch (error) {
+        core.warning(`Could not write GitHub Actions failure summary: ${error}`);
+    }
+}
+function workflowRunUrl() {
+    const { GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+    if (!GITHUB_SERVER_URL || !GITHUB_REPOSITORY || !GITHUB_RUN_ID)
+        return undefined;
+    return `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+}
+function formatReviewStatusDescription(counts) {
+    const total = counts.high + counts.medium + counts.low;
+    if (total === 0) {
+        return counts.suggestions > 0
+            ? `Review complete: no issues found (${counts.suggestions} suggestion${counts.suggestions === 1 ? "" : "s"})`
+            : "Review complete: no issues found";
+    }
+    return `Review complete: ${counts.high} High, ${counts.medium} Medium, ${counts.low} Low`;
+}
+/** Post the completed review, emit outputs, and publish a passing commit status. */
+async function postReviewedReceipt(octokit, target, findings, maxComments) {
+    const reviewer = new github_reviewer_1.GitHubReviewer(octokit, maxComments);
+    const posted = await reviewer.postReview(target.owner, target.repo, target.pullNumber, findings, target.headSha);
+    setPostedOutputs("reviewed", target.headSha, posted);
+    await reviewer.postCommitStatus(target.owner, target.repo, target.headSha, "success", formatReviewStatusDescription(posted.counts), posted.url);
+    return posted;
+}
+/** Post the head-bound incomplete receipt, commit status, job summary, then fail the job. */
 async function handleReviewFailure(failure) {
     const { octokit, target, message, command } = failure;
+    let posted;
     if (octokit && target && command === "review") {
+        const reviewer = new github_reviewer_1.GitHubReviewer(octokit);
         try {
-            const posted = await new github_reviewer_1.GitHubReviewer(octokit).postFailureReview(target.owner, target.repo, target.pullNumber, message, target.headSha);
+            posted = await reviewer.postFailureReview(target.owner, target.repo, target.pullNumber, message, target.headSha);
             setPostedOutputs("incomplete", target.headSha, posted);
         }
         catch (reviewError) {
+            await reviewer.postCommitStatus(target.owner, target.repo, target.headSha, "failure", message, workflowRunUrl());
+            await writeFailureSummary(target, message);
             core.setFailed(`Could not post incomplete review: ${reviewError}`);
             setTerminalOutputs({ outcome: "incomplete", head: target.headSha, counts: outcome_1.ZERO_COUNTS });
-            return;
+            return undefined;
         }
+        await reviewer.postCommitStatus(target.owner, target.repo, target.headSha, "failure", message, posted.url || workflowRunUrl());
     }
+    await writeFailureSummary(target, message, posted?.url);
     core.setFailed(message);
+    return posted;
 }
 /**
  * Post the head-bound receipt for a head with nothing reviewable, and emit the
@@ -4772,14 +4879,18 @@ async function handleReviewFailure(failure) {
  * but the outputs still name the skipped head.
  */
 async function postSkippedReceipt(octokit, target, reason) {
+    const reviewer = new github_reviewer_1.GitHubReviewer(octokit);
+    let postedUrl;
     try {
-        const posted = await new github_reviewer_1.GitHubReviewer(octokit).postSkippedReview(target.owner, target.repo, target.pullNumber, target.headSha, reason);
+        const posted = await reviewer.postSkippedReview(target.owner, target.repo, target.pullNumber, target.headSha, reason);
+        postedUrl = posted.url;
         setPostedOutputs("skipped", target.headSha, posted);
     }
     catch (error) {
         core.warning(`Could not post skipped receipt: ${error}`);
         setTerminalOutputs({ outcome: "skipped", head: target.headSha, counts: outcome_1.ZERO_COUNTS });
     }
+    await reviewer.postCommitStatus(target.owner, target.repo, target.headSha, "success", `Nothing to review: ${reason}`, postedUrl || workflowRunUrl());
 }
 //# sourceMappingURL=review-run.js.map
 
@@ -5013,7 +5124,7 @@ exports.statusLine = {
     running: (head, detail = "") => `${prefix} :hourglass_flowing_sand: reviewing ${short(head)}${detail ? ` · ${oneLine(detail)}` : ""}`,
     reviewed: (head, counts, url) => `${prefix} :white_check_mark: reviewed ${short(head)}: ${counts.high} High, ${counts.medium} Medium, ${counts.low} Low · [review](${url}). Advisory; comment \`/robin\` to review again.`,
     skipped: (head, reason) => `${prefix} :white_check_mark: nothing to review at ${short(head)}: ${oneLine(reason)}`,
-    failed: (head, reason) => `${prefix} :warning: could not finish ${short(head)}: ${oneLine(reason).replace(/\.$/, "")}. Comment \`/robin\` to retry.`,
+    failed: (head, reason, url) => `${prefix} :warning: could not finish ${short(head)}: ${oneLine(reason).replace(/\.$/, "")}${url ? ` · [details](${url})` : ""}. Comment \`/robin\` to retry.`,
     interrupted: (head) => `${prefix} :warning: interrupted at ${short(head)} (cancelled or timed out). Comment \`/robin\` to retry.`,
     summarizing: (head) => `${prefix} :hourglass_flowing_sand: summarizing ${short(head)}`,
     summarized: (head) => `${prefix} :white_check_mark: summary of ${short(head)} posted below.`,

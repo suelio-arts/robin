@@ -5,7 +5,7 @@ import { LLMClient } from "./llm-client";
 import { councilReceipt, createCouncilSeat } from "./council";
 import { type ChatSeat, createPrimarySeat, parseFallbackModels, primaryFallbackReceipt } from "./primary-seat";
 import { GitUtils } from "./git-utils";
-import { GitHubReviewer, ROBIN_SIGNATURE, formatPriorFindings } from "./github-reviewer";
+import { ROBIN_SIGNATURE, formatPriorFindings } from "./github-reviewer";
 import { DEFAULT_LLM_TIMEOUT_MS, parseLLMTimeout } from "./config";
 import { filterDiff, isWhitespaceOnlyDiff, splitDiffIntoFiles } from "./diff-filter";
 import {
@@ -20,9 +20,9 @@ import { isPullRequestReviewEvent, workflowDispatchPrNumber } from "./events";
 import {
   ReviewTarget,
   handleReviewFailure,
+  postReviewedReceipt,
   postSkippedReceipt,
   resolveReviewTarget,
-  setPostedOutputs,
 } from "./review-run";
 import { formatJevReceipt, PIECE_CONCURRENCY, reviewPieces, runReviewCore, seatCalls } from "./review-core";
 import { JevClient, resolveJevApiKey } from "./jev-client";
@@ -296,9 +296,7 @@ async function run(): Promise<void> {
 
       core.info(`Found ${findings.high.length} high, ${findings.medium.length} medium, ${findings.low.length} low, ${findings.suggestions.length} suggestions`);
 
-      const reviewer = new GitHubReviewer(octokit as any, maxComments);
-      const posted = await reviewer.postReview(owner, repo, prNumber, findings, headSha);
-      setPostedOutputs("reviewed", headSha, posted);
+      const posted = await postReviewedReceipt(octokit as any, reviewTarget, findings, maxComments);
       await show(statusLine.reviewed(headSha, posted.counts, posted.url));
     }
 
@@ -308,13 +306,13 @@ async function run(): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     onJobCancelled = undefined;
-    if (showStatus && target) await showStatus(statusLine.failed(target.headSha, message));
-    await handleReviewFailure({
+    const posted = await handleReviewFailure({
       octokit,
       target,
       message,
       command: statusCommand,
     });
+    if (showStatus && target) await showStatus(statusLine.failed(target.headSha, message, posted?.url));
   }
 }
 

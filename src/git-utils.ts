@@ -59,6 +59,50 @@ export class GitUtils {
     return stdout;
   }
 
+  /**
+   * Compute the incremental diff between a previously reviewed commit and the
+   * current PR head. Tries local git first, then GitHub's compare API; falls
+   * back gracefully with a reason if the prior commit was force-pushed away.
+   */
+  async getIncrementalDiff(
+    owner: string,
+    repo: string,
+    fromSha: string,
+    toSha: string
+  ): Promise<{diff: string; unavailableReason?: string}> {
+    if (fromSha === toSha) {
+      return {diff: "", unavailableReason: `Head commit ${toSha.slice(0, 7)} is unchanged since the previous Robin review.`};
+    }
+    if (/^[0-9a-f]{40}$/i.test(fromSha) && /^[0-9a-f]{40}$/i.test(toSha)) {
+      try {
+        const {stdout} = await exec(
+          "git",
+          ["-C", this.workspace, "diff", "--no-ext-diff", "--no-textconv", "--no-color", `${fromSha}..${toSha}`, "--"],
+          {encoding: "utf8", maxBuffer: 50 * 1024 * 1024}
+        );
+        return {diff: stdout};
+      } catch {
+        // Prior commit may not exist locally (e.g. force-push); fall back to GitHub compare API.
+      }
+    }
+    try {
+      const response = await this.octokit.rest.repos.compareCommitsWithBasehead({
+        owner,
+        repo,
+        basehead: `${fromSha}...${toSha}`,
+        mediaType: {format: "diff"},
+      });
+      const diff = typeof response.data === "string" ? response.data : "";
+      return {diff};
+    } catch (error) {
+      core.warning(`Could not compute incremental diff (${fromSha.slice(0, 7)}..${toSha.slice(0, 7)}): ${error}`);
+      return {
+        diff: "",
+        unavailableReason: `Incremental diff from ${fromSha.slice(0, 7)} to ${toSha.slice(0, 7)} is unavailable (branch may have been force-pushed or rewritten).`,
+      };
+    }
+  }
+
   async getFileContent(owner: string, repo: string, path: string, ref: string): Promise<string> {
     const key = `${owner}/${repo}@${ref}:${path}`;
     if (!this.contents.has(key)) this.contents.set(key, this.fetchFileContent(owner, repo, path, ref));

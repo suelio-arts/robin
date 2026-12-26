@@ -35,14 +35,14 @@ export function getRoundScopeInstructions(reviewRound: number, hasUnresolvedShow
   if (reviewRound === 2) {
     return [
       `FOLLOW-UP REVIEW ROUND ${reviewRound} (recheck-only scope):`,
-      "ONLY recheck the prior Robin findings and lines changed since the previous review. Do NOT raise new unrelated issues on untouched code.",
+      "ONLY recheck the prior Robin findings and lines changed since the previous review (see CHANGES SINCE PREVIOUS ROBIN REVIEW when provided). Do NOT raise new unrelated issues on untouched code.",
       "Nits, style, and low-severity findings never block a merge and must be omitted on follow-up rounds (leave `low` and `suggestions` empty).",
     ].join("\n");
   }
   if (reviewRound === 3) {
     return [
       `FOLLOW-UP REVIEW ROUND ${reviewRound} (final round — showstoppers only):`,
-      "ONLY recheck the prior Robin findings and lines changed since the previous review. Do NOT raise new unrelated issues on untouched code.",
+      "ONLY recheck the prior Robin findings and lines changed since the previous review (see CHANGES SINCE PREVIOUS ROBIN REVIEW when provided). Do NOT raise new unrelated issues on untouched code.",
       "Restrict findings to showstoppers (`high` severity) ONLY — proven production, security, data-loss, build, or migration failures. Omit all `medium`, `low`, and `suggestions` findings (return empty arrays); nits never block a merge.",
     ].join("\n");
   }
@@ -50,7 +50,7 @@ export function getRoundScopeInstructions(reviewRound: number, hasUnresolvedShow
     return [
       `FOLLOW-UP REVIEW ROUND ${reviewRound} (unresolved showstopper recheck ONLY):`,
       "The 3-round cap was exceeded solely because an unresolved `high` showstopper remains.",
-      "ONLY recheck the unresolved showstopper(s) and lines changed to fix them. Do NOT raise new unrelated issues on untouched code.",
+      "ONLY recheck the unresolved showstopper(s) and lines changed to fix them (see CHANGES SINCE PREVIOUS ROBIN REVIEW when provided). Do NOT raise new unrelated issues on untouched code.",
       "Restrict findings to showstoppers (`high` severity) ONLY; omit all `medium`, `low`, and `suggestions` findings (return empty arrays).",
     ].join("\n");
   }

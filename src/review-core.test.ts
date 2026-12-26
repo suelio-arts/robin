@@ -341,4 +341,50 @@ describe("review round policy", () => {
     expect(result.findings.high).toHaveLength(1);
     expect(result.findings.medium).toHaveLength(0);
   });
+
+  it("injects lastReviewedSha incremental diff into round 2+ discovery and final gate", async () => {
+    const seen: Array<{stage: string; input: string}> = [];
+    const llm = {
+      chatCompletion: async (_system: string, input: string) => {
+        const stage = currentStage()?.stage ?? "unknown";
+        seen.push({stage, input});
+        if (stage === "final-gate") {
+          const proof = {trigger: "call", path: "changed line", impact: "failure", evidence: "exact diff"};
+          return {content: JSON.stringify({approved: {c1: proof}, rejected: {}, already_reported: {}})};
+        }
+        return {
+          content: JSON.stringify({
+            summary: "",
+            high: [{file: "a.ts", line: 1, description: "Regression in fix"}],
+            medium: [],
+            low: [],
+            suggestions: [],
+          }),
+        };
+      },
+    } as unknown as LLMClient;
+
+    const prevSha = "1111111222222233333334444444555555566666";
+    const headSha = "aaaaaaa222222233333334444444555555566666";
+    const incDiff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-prevFix\n+newFix\n";
+
+    await runReviewCore({
+      git, owner: "o", repo: "r", baseRef: "base", headRef: headSha,
+      reviewDiff: sampleDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      reviewRound: 2, hasUnresolvedShowstopper: false,
+      lastReviewedSha: prevSha,
+      incrementalDiff: incDiff,
+      loadPriorFindings: async () => "a.ts:1: **Robin** — :rotating_light: HIGH\n\nPrior issue",
+    });
+
+    const discovery = seen.filter((s) => s.stage === "discovery");
+    const gate = seen.filter((s) => s.stage === "final-gate");
+    expect(discovery.length).toBeGreaterThan(0);
+    expect(gate).toHaveLength(1);
+    for (const call of [...discovery, ...gate]) {
+      expect(call.input).toContain("CHANGES SINCE PREVIOUS ROBIN REVIEW (1111111..aaaaaaa");
+      expect(call.input).toContain("+newFix");
+    }
+  });
 });

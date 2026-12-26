@@ -1033,6 +1033,42 @@ class GitUtils {
         });
         return stdout;
     }
+    /**
+     * Compute the incremental diff between a previously reviewed commit and the
+     * current PR head. Tries local git first, then GitHub's compare API; falls
+     * back gracefully with a reason if the prior commit was force-pushed away.
+     */
+    async getIncrementalDiff(owner, repo, fromSha, toSha) {
+        if (fromSha === toSha) {
+            return { diff: "", unavailableReason: `Head commit ${toSha.slice(0, 7)} is unchanged since the previous Robin review.` };
+        }
+        if (/^[0-9a-f]{40}$/i.test(fromSha) && /^[0-9a-f]{40}$/i.test(toSha)) {
+            try {
+                const { stdout } = await exec("git", ["-C", this.workspace, "diff", "--no-ext-diff", "--no-textconv", "--no-color", `${fromSha}..${toSha}`, "--"], { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+                return { diff: stdout };
+            }
+            catch {
+                // Prior commit may not exist locally (e.g. force-push); fall back to GitHub compare API.
+            }
+        }
+        try {
+            const response = await this.octokit.rest.repos.compareCommitsWithBasehead({
+                owner,
+                repo,
+                basehead: `${fromSha}...${toSha}`,
+                mediaType: { format: "diff" },
+            });
+            const diff = typeof response.data === "string" ? response.data : "";
+            return { diff };
+        }
+        catch (error) {
+            core.warning(`Could not compute incremental diff (${fromSha.slice(0, 7)}..${toSha.slice(0, 7)}): ${error}`);
+            return {
+                diff: "",
+                unavailableReason: `Incremental diff from ${fromSha.slice(0, 7)} to ${toSha.slice(0, 7)} is unavailable (branch may have been force-pushed or rewritten).`,
+            };
+        }
+    }
     async getFileContent(owner, repo, path, ref) {
         const key = `${owner}/${repo}@${ref}:${path}`;
         if (!this.contents.has(key))
@@ -1169,6 +1205,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.GitHubReviewer = exports.ROBIN_STATUS_CONTEXT = exports.ROBIN_SIGNATURE = void 0;
 exports.isHighSeverityComment = isHighSeverityComment;
 exports.isCompletedRobinReview = isCompletedRobinReview;
+exports.extractBodyHighFindings = extractBodyHighFindings;
 exports.formatPriorFindings = formatPriorFindings;
 exports.summarizePriorRobinReviews = summarizePriorRobinReviews;
 const core = __importStar(__nccwpck_require__(7484));
@@ -1492,6 +1529,7 @@ class GitHubReviewer {
 }
 exports.GitHubReviewer = GitHubReviewer;
 const HIGH_SEVERITY_COMMENT_PATTERN = /(?::rotating_light:|🚨)\s*HIGH\b|^\*\*Robin\*\*\s+—\s+.*?\bHIGH\b/m;
+const BODY_HIGH_COUNT_PATTERN = /(?::rotating_light:|🚨)\s*\*\*(\d+)\s+High\*\*/i;
 function isHighSeverityComment(body) {
     return Boolean(body && HIGH_SEVERITY_COMMENT_PATTERN.test(body));
 }
@@ -1503,6 +1541,33 @@ function isCompletedRobinReview(body) {
         return marker.outcome === "reviewed";
     return !body.includes("Review Failed") && !body.includes("Nothing to review");
 }
+function parseBodyHighCount(body) {
+    if (!body)
+        return 0;
+    const marker = (0, outcome_1.parseOutcomeMarker)(body);
+    if (marker?.counts)
+        return marker.counts.high;
+    const match = BODY_HIGH_COUNT_PATTERN.exec(body);
+    return match ? Number(match[1]) : 0;
+}
+/** Extract High findings that could not be posted inline from a Robin review body. */
+function extractBodyHighFindings(body) {
+    if (!body)
+        return [];
+    const heading = "Findings Not Posted Inline";
+    const start = body.indexOf(heading);
+    if (start === -1)
+        return [];
+    const afterHeading = body.slice(start + heading.length);
+    const footerIndex = afterHeading.indexOf("\n---");
+    const section = (footerIndex === -1 ? afterHeading : afterHeading.slice(0, footerIndex)).trim();
+    if (!section)
+        return [];
+    return section
+        .split(/\n{2,}/)
+        .map((block) => block.trim())
+        .filter((block) => /^(?::rotating_light:|🚨)(?:\s|$)/.test(block));
+}
 /** Prior Robin findings, minus any whose thread a human has resolved. */
 function formatPriorFindings(comments, robinReviewIds, resolvedCommentIds) {
     return comments
@@ -1512,22 +1577,48 @@ function formatPriorFindings(comments, robinReviewIds, resolvedCommentIds) {
         .join("\n\n")
         .slice(-30000);
 }
-/** Summarize prior Robin reviews: unresolved findings, completed round count, and unresolved High showstoppers. */
+/** Summarize prior Robin reviews: unresolved findings, completed round count, unresolved High showstoppers, and last reviewed SHA. */
 function summarizePriorRobinReviews(reviews, comments, resolvedCommentIds) {
     const robinReviewIds = new Set(reviews
         .filter(({ body }) => (body || "").includes(exports.ROBIN_SIGNATURE))
         .map(({ id }) => id));
-    const priorRoundCount = reviews.filter(({ body }) => isCompletedRobinReview(body)).length;
+    const completedReviews = reviews.filter(({ body }) => isCompletedRobinReview(body));
+    const priorRoundCount = completedReviews.length;
     if (robinReviewIds.size === 0) {
         return { findings: "", priorRoundCount: 0, hasUnresolvedShowstopper: false };
     }
     const unresolvedComments = comments
         .filter(({ pull_request_review_id: id }) => id !== null && id !== undefined && robinReviewIds.has(id))
         .filter(({ id }) => !resolvedCommentIds.has(id));
+    const hasUnresolvedInlineHigh = unresolvedComments.some(({ body }) => isHighSeverityComment(body));
+    const latestCompleted = completedReviews[completedReviews.length - 1];
+    const lastReviewedSha = latestCompleted?.commit_id
+        || (0, outcome_1.parseOutcomeMarker)(latestCompleted?.body || "")?.head
+        || undefined;
+    let hasUnresolvedBodyHigh = false;
+    let bodyHighFindings = [];
+    if (latestCompleted) {
+        const latestHighCount = parseBodyHighCount(latestCompleted.body);
+        const inlineHighOnLatest = comments.filter(({ pull_request_review_id: id, body }) => id === latestCompleted.id && isHighSeverityComment(body)).length;
+        bodyHighFindings = extractBodyHighFindings(latestCompleted.body);
+        hasUnresolvedBodyHigh = latestHighCount > inlineHighOnLatest || bodyHighFindings.length > 0;
+    }
+    let findings = formatPriorFindings(comments, robinReviewIds, resolvedCommentIds);
+    if (hasUnresolvedBodyHigh) {
+        const extraBlocks = bodyHighFindings.length > 0
+            ? bodyHighFindings
+            : [`(Review body reported unresolved High showstopper on ${(lastReviewedSha || "previous head").slice(0, 7)})`];
+        const missing = extraBlocks.filter((block) => !findings.includes(block));
+        if (missing.length > 0) {
+            const bodySection = missing.map((block) => `[Review body HIGH]: ${block}`).join("\n\n");
+            findings = [findings, bodySection].filter(Boolean).join("\n\n").slice(-30000);
+        }
+    }
     return {
-        findings: formatPriorFindings(comments, robinReviewIds, resolvedCommentIds),
+        findings,
         priorRoundCount,
-        hasUnresolvedShowstopper: unresolvedComments.some(({ body }) => isHighSeverityComment(body)),
+        hasUnresolvedShowstopper: hasUnresolvedInlineHigh || hasUnresolvedBodyHigh,
+        ...(lastReviewedSha ? { lastReviewedSha } : {}),
     };
 }
 //# sourceMappingURL=github-reviewer.js.map
@@ -3032,7 +3123,20 @@ async function run() {
         else {
             const prior = await loadPriorRobinFindings(octokit, owner, repo, prNumber);
             const reviewRound = prior.priorRoundCount + 1;
-            core.info(`Review round: ${reviewRound} (prior completed reviews: ${prior.priorRoundCount}, unresolved showstopper: ${prior.hasUnresolvedShowstopper})`);
+            core.info(`Review round: ${reviewRound} (prior completed reviews: ${prior.priorRoundCount}, unresolved showstopper: ${prior.hasUnresolvedShowstopper}${prior.lastReviewedSha ? `, lastReviewedSha: ${prior.lastReviewedSha.slice(0, 7)}` : ""})`);
+            let incrementalDiff = "";
+            let incrementalDiffNote;
+            if (reviewRound >= 2 && (reviewRound <= review_prompts_1.MAX_REVIEW_ROUNDS || prior.hasUnresolvedShowstopper) && prior.lastReviewedSha) {
+                const inc = await gitUtils.getIncrementalDiff(owner, repo, prior.lastReviewedSha, headRef);
+                incrementalDiffNote = inc.unavailableReason;
+                if (inc.diff.trim()) {
+                    const { filtered: filteredInc } = (0, diff_filter_1.filterDiff)(inc.diff, repoConfig.skipPaths || []);
+                    const effectiveInc = filteredInc.trim() ? filteredInc : inc.diff;
+                    incrementalDiff = effectiveInc.length > maxDiffSize
+                        ? effectiveInc.slice(0, maxDiffSize) + "\n\n[... Incremental diff truncated due to size limit]"
+                        : effectiveInc;
+                }
+            }
             const timings = new review_timing_1.ReviewTimings();
             const { findings, evidenceRequests, usedFollowups, jevSummary, capped } = await (0, review_core_1.runReviewCore)({
                 git: gitUtils, owner, repo, baseRef, headRef, reviewDiff, maxDiffSize, pieceConcurrency: review_core_1.PIECE_CONCURRENCY,
@@ -3041,6 +3145,9 @@ async function run() {
                 timings,
                 reviewRound,
                 hasUnresolvedShowstopper: prior.hasUnresolvedShowstopper,
+                lastReviewedSha: prior.lastReviewedSha,
+                incrementalDiff,
+                incrementalDiffNote,
                 loadPriorFindings: async () => prior.findings,
             });
             if (capped) {
@@ -3568,14 +3675,14 @@ function getRoundScopeInstructions(reviewRound, hasUnresolvedShowstopper = false
     if (reviewRound === 2) {
         return [
             `FOLLOW-UP REVIEW ROUND ${reviewRound} (recheck-only scope):`,
-            "ONLY recheck the prior Robin findings and lines changed since the previous review. Do NOT raise new unrelated issues on untouched code.",
+            "ONLY recheck the prior Robin findings and lines changed since the previous review (see CHANGES SINCE PREVIOUS ROBIN REVIEW when provided). Do NOT raise new unrelated issues on untouched code.",
             "Nits, style, and low-severity findings never block a merge and must be omitted on follow-up rounds (leave `low` and `suggestions` empty).",
         ].join("\n");
     }
     if (reviewRound === 3) {
         return [
             `FOLLOW-UP REVIEW ROUND ${reviewRound} (final round — showstoppers only):`,
-            "ONLY recheck the prior Robin findings and lines changed since the previous review. Do NOT raise new unrelated issues on untouched code.",
+            "ONLY recheck the prior Robin findings and lines changed since the previous review (see CHANGES SINCE PREVIOUS ROBIN REVIEW when provided). Do NOT raise new unrelated issues on untouched code.",
             "Restrict findings to showstoppers (`high` severity) ONLY — proven production, security, data-loss, build, or migration failures. Omit all `medium`, `low`, and `suggestions` findings (return empty arrays); nits never block a merge.",
         ].join("\n");
     }
@@ -3583,7 +3690,7 @@ function getRoundScopeInstructions(reviewRound, hasUnresolvedShowstopper = false
         return [
             `FOLLOW-UP REVIEW ROUND ${reviewRound} (unresolved showstopper recheck ONLY):`,
             "The 3-round cap was exceeded solely because an unresolved `high` showstopper remains.",
-            "ONLY recheck the unresolved showstopper(s) and lines changed to fix them. Do NOT raise new unrelated issues on untouched code.",
+            "ONLY recheck the unresolved showstopper(s) and lines changed to fix them (see CHANGES SINCE PREVIOUS ROBIN REVIEW when provided). Do NOT raise new unrelated issues on untouched code.",
             "Restrict findings to showstoppers (`high` severity) ONLY; omit all `medium`, `low`, and `suggestions` findings (return empty arrays).",
         ].join("\n");
     }
@@ -4184,6 +4291,9 @@ async function runReviewCore(input) {
     const { git, owner, repo, baseRef, headRef, reviewDiff, reviewInstructions, jsonResponseMode, llm, council, jev, timings } = input;
     const reviewRound = input.reviewRound ?? 1;
     const hasUnresolvedShowstopper = input.hasUnresolvedShowstopper ?? false;
+    const incrementalSection = reviewRound >= 2
+        ? formatIncrementalSection(input.lastReviewedSha, headRef, input.incrementalDiff, input.incrementalDiffNote)
+        : "";
     if (reviewRound > review_prompts_1.MAX_REVIEW_ROUNDS && !hasUnresolvedShowstopper) {
         core.info(`Round cap reached (round ${reviewRound} > ${review_prompts_1.MAX_REVIEW_ROUNDS}) with no unresolved showstoppers; skipping LLM discovery.`);
         return {
@@ -4225,7 +4335,7 @@ async function runReviewCore(input) {
                 if (triage.passes === 1) {
                     jevCounts.singlePassPieces += 1;
                     const context = await timings.time("context", () => (0, review_context_1.buildFileContext)(git, owner, repo, piece, baseRef, headRef), number);
-                    const review = await timings.time("discovery", () => discoverSinglePass(llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined, reviewRound, hasUnresolvedShowstopper, preloadedPrior), number);
+                    const review = await timings.time("discovery", () => discoverSinglePass(llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined, reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection), number);
                     core.info(timings.pieceLine(number, pieces.length));
                     return { review, evidenceRequests: 0, followedUp: false };
                 }
@@ -4233,7 +4343,7 @@ async function runReviewCore(input) {
             }
             core.info(`Reviewing chunk ${number}/${pieces.length}...`);
             const context = await timings.time("context", () => (0, review_context_1.buildFileContext)(git, owner, repo, piece, baseRef, headRef), number);
-            const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode, (requests) => timings.time("evidence", () => (0, evidence_loop_1.executeEvidenceRequests)(git, owner, repo, headRef, requests), number), reviewBudget, timings, number, council, reviewRound, hasUnresolvedShowstopper, preloadedPrior);
+            const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode, (requests) => timings.time("evidence", () => (0, evidence_loop_1.executeEvidenceRequests)(git, owner, repo, headRef, requests), number), reviewBudget, timings, number, council, reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection);
             core.info(timings.pieceLine(number, pieces.length));
             return result;
         }),
@@ -4245,7 +4355,7 @@ async function runReviewCore(input) {
     const evidenceRequests = reviews.reduce((total, review) => total + review.evidenceRequests, 0);
     const findings = await timings.time("final-gate", () => runFinalGate({
         llm, reviews: candidateReviews, diff: reviewDiff, contractEvidence, priorRobinFindings, reviewInstructions,
-        git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper,
+        git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper, incrementalSection,
     }));
     const jevSummary = jev && jevStartStats ? {
         mode: jev.mode,
@@ -4256,31 +4366,32 @@ async function runReviewCore(input) {
     } : undefined;
     return { findings, pieces: pieces.length, evidenceRequests, usedFollowups: reviewBudget.usedFollowups, jevSummary };
 }
-async function runReview(llm, diff, reviewInstructions, jsonResponseMode, context = "", focusInstructions = "", effortOverride, reviewRound = 1, hasUnresolvedShowstopper = false, priorRobinFindings = "") {
+async function runReview(llm, diff, reviewInstructions, jsonResponseMode, context = "", focusInstructions = "", effortOverride, reviewRound = 1, hasUnresolvedShowstopper = false, priorRobinFindings = "", incrementalSection = "") {
     const systemPrompt = (0, review_prompts_1.getReviewPrompt)(reviewInstructions, reviewRound, hasUnresolvedShowstopper);
     const userContent = [
         buildReviewInput(diff, context),
+        reviewRound >= 2 && incrementalSection,
         reviewRound >= 2 && priorRobinFindings.trim() && `PRIOR ROBIN FINDINGS (recheck only these and changed lines):\n${priorRobinFindings}`,
         focusInstructions && `REVIEW FOCUS:\n${focusInstructions}`,
     ].filter(Boolean).join("\n\n");
     core.info("Getting full code review...");
     return await llm.chatCompletion(systemPrompt, userContent, jsonResponseMode, effortOverride);
 }
-async function discoverSinglePass(llm, diff, context, reviewInstructions, jsonResponseMode, effortOverride, reviewRound = 1, hasUnresolvedShowstopper = false, priorRobinFindings = "") {
+async function discoverSinglePass(llm, diff, context, reviewInstructions, jsonResponseMode, effortOverride, reviewRound = 1, hasUnresolvedShowstopper = false, priorRobinFindings = "", incrementalSection = "") {
     const focus = "Look for concrete bugs, broken contracts, regressions, and security or data-loss issues introduced by this diff.";
-    const response = await runReview(llm, diff, reviewInstructions, jsonResponseMode, context, focus, effortOverride, reviewRound, hasUnresolvedShowstopper, priorRobinFindings);
+    const response = await runReview(llm, diff, reviewInstructions, jsonResponseMode, context, focus, effortOverride, reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection);
     const parsed = review_parser_1.ReviewParser.parseDetailed(response.content);
     if (!(0, review_retry_1.shouldRetryStructuredReview)(parsed.findings, parsed.usedJson))
         return parsed.findings;
-    return review_parser_1.ReviewParser.parse((await runReview(llm, diff, reviewInstructions, true, context, `${focus}\n\nReturn ONLY a single valid JSON object.`, effortOverride, reviewRound, hasUnresolvedShowstopper, priorRobinFindings)).content);
+    return review_parser_1.ReviewParser.parse((await runReview(llm, diff, reviewInstructions, true, context, `${focus}\n\nReturn ONLY a single valid JSON object.`, effortOverride, reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection)).content);
 }
-async function discoverPiece(llm, diff, context, reviewInstructions, jsonResponseMode, loadEvidence, budget, timings, piece, council, reviewRound = 1, hasUnresolvedShowstopper = false, priorRobinFindings = "") {
+async function discoverPiece(llm, diff, context, reviewInstructions, jsonResponseMode, loadEvidence, budget, timings, piece, council, reviewRound = 1, hasUnresolvedShowstopper = false, priorRobinFindings = "", incrementalSection = "") {
     const completeWith = (seat) => async (instructions) => {
-        const response = await runReview(seat, diff, reviewInstructions, jsonResponseMode, context, instructions, undefined, reviewRound, hasUnresolvedShowstopper, priorRobinFindings);
+        const response = await runReview(seat, diff, reviewInstructions, jsonResponseMode, context, instructions, undefined, reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection);
         const parsed = review_parser_1.ReviewParser.parseDetailed(response.content);
         if (!(0, review_retry_1.shouldRetryStructuredReview)(parsed.findings, parsed.usedJson))
             return parsed.findings;
-        return review_parser_1.ReviewParser.parse((await runReview(seat, diff, reviewInstructions, true, context, `${instructions}\n\nReturn ONLY a single valid JSON object.`, undefined, reviewRound, hasUnresolvedShowstopper, priorRobinFindings)).content);
+        return review_parser_1.ReviewParser.parse((await runReview(seat, diff, reviewInstructions, true, context, `${instructions}\n\nReturn ONLY a single valid JSON object.`, undefined, reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection)).content);
     };
     const complete = completeWith(llm);
     // A lost council seat must not cost the pass: the primary seat runs it instead.
@@ -4299,7 +4410,7 @@ async function discoverPiece(llm, diff, context, reviewInstructions, jsonRespons
     return (0, discovery_1.runDiscovery)(complete, loadEvidence, budget, councilComplete, (stage, run) => timings.time(stage, run, piece));
 }
 async function runFinalGate(input) {
-    const { llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper } = input;
+    const { llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper, incrementalSection } = input;
     const allCandidates = (0, precision_gate_1.buildPrecisionCandidates)(reviews);
     const candidates = filterCandidatesForRound(allCandidates, reviewRound);
     core.info(`Precision gate: ${candidates.length} candidates${candidates.length !== allCandidates.length ? ` (filtered from ${allCandidates.length} for round ${reviewRound})` : ""}`);
@@ -4387,6 +4498,7 @@ async function runFinalGate(input) {
             JSON.stringify(gateCandidates),
             contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${(0, contract_discovery_1.wrapContractSearchEvidence)(contractEvidence)}`,
             priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
+            incrementalSection,
             `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, gateCandidates.map(({ finding }) => finding))}`,
         ].filter(Boolean).join("\n\n");
         const councilVote = council && (async () => {
@@ -4448,6 +4560,22 @@ async function runFinalGate(input) {
     enforceRoundSeverityScope(precise, reviewRound);
     deduplicateFindings(precise);
     return precise;
+}
+function formatIncrementalSection(lastReviewedSha, headRef, incrementalDiff, incrementalDiffNote) {
+    const range = lastReviewedSha ? `${lastReviewedSha.slice(0, 7)}..${headRef.slice(0, 7)}` : "previous review..head";
+    if (incrementalDiff && incrementalDiff.trim()) {
+        const annotated = (0, diff_annotate_1.annotateDiffWithLineNumbers)(incrementalDiff);
+        return [
+            `CHANGES SINCE PREVIOUS ROBIN REVIEW (${range} — focus recheck on these changes and prior findings):`,
+            "```diff",
+            annotated,
+            "```",
+        ].join("\n");
+    }
+    if (incrementalDiffNote && incrementalDiffNote.trim()) {
+        return `CHANGES SINCE PREVIOUS ROBIN REVIEW (${range}):\n${incrementalDiffNote.trim()}`;
+    }
+    return "";
 }
 function filterCandidatesForRound(candidates, reviewRound) {
     if (reviewRound >= 3)

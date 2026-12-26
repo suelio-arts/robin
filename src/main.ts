@@ -273,7 +273,20 @@ async function run(): Promise<void> {
     } else {
       const prior = await loadPriorRobinFindings(octokit, owner, repo, prNumber);
       const reviewRound = prior.priorRoundCount + 1;
-      core.info(`Review round: ${reviewRound} (prior completed reviews: ${prior.priorRoundCount}, unresolved showstopper: ${prior.hasUnresolvedShowstopper})`);
+      core.info(`Review round: ${reviewRound} (prior completed reviews: ${prior.priorRoundCount}, unresolved showstopper: ${prior.hasUnresolvedShowstopper}${prior.lastReviewedSha ? `, lastReviewedSha: ${prior.lastReviewedSha.slice(0, 7)}` : ""})`);
+      let incrementalDiff = "";
+      let incrementalDiffNote: string | undefined;
+      if (reviewRound >= 2 && (reviewRound <= MAX_REVIEW_ROUNDS || prior.hasUnresolvedShowstopper) && prior.lastReviewedSha) {
+        const inc = await gitUtils.getIncrementalDiff(owner, repo, prior.lastReviewedSha, headRef);
+        incrementalDiffNote = inc.unavailableReason;
+        if (inc.diff.trim()) {
+          const {filtered: filteredInc} = filterDiff(inc.diff, repoConfig.skipPaths || []);
+          const effectiveInc = filteredInc.trim() ? filteredInc : inc.diff;
+          incrementalDiff = effectiveInc.length > maxDiffSize
+            ? effectiveInc.slice(0, maxDiffSize) + "\n\n[... Incremental diff truncated due to size limit]"
+            : effectiveInc;
+        }
+      }
       const timings = new ReviewTimings();
       const {findings, evidenceRequests, usedFollowups, jevSummary, capped} = await runReviewCore({
         git: gitUtils, owner, repo, baseRef, headRef, reviewDiff, maxDiffSize, pieceConcurrency: PIECE_CONCURRENCY,
@@ -282,6 +295,9 @@ async function run(): Promise<void> {
         timings,
         reviewRound,
         hasUnresolvedShowstopper: prior.hasUnresolvedShowstopper,
+        lastReviewedSha: prior.lastReviewedSha,
+        incrementalDiff,
+        incrementalDiffNote,
         loadPriorFindings: async () => prior.findings,
       });
       if (capped) {

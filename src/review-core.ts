@@ -73,6 +73,9 @@ export interface ReviewCoreInput {
   loadPriorFindings: () => Promise<string>;
   reviewRound?: number;
   hasUnresolvedShowstopper?: boolean;
+  lastReviewedSha?: string;
+  incrementalDiff?: string;
+  incrementalDiffNote?: string;
   timings: ReviewTimings;
 }
 
@@ -125,6 +128,9 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
   const {git, owner, repo, baseRef, headRef, reviewDiff, reviewInstructions, jsonResponseMode, llm, council, jev, timings} = input;
   const reviewRound = input.reviewRound ?? 1;
   const hasUnresolvedShowstopper = input.hasUnresolvedShowstopper ?? false;
+  const incrementalSection = reviewRound >= 2
+    ? formatIncrementalSection(input.lastReviewedSha, headRef, input.incrementalDiff, input.incrementalDiffNote)
+    : "";
   if (reviewRound > MAX_REVIEW_ROUNDS && !hasUnresolvedShowstopper) {
     core.info(`Round cap reached (round ${reviewRound} > ${MAX_REVIEW_ROUNDS}) with no unresolved showstoppers; skipping LLM discovery.`);
     return {
@@ -170,7 +176,7 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
           const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
           const review = await timings.time("discovery", () => discoverSinglePass(
             llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined,
-            reviewRound, hasUnresolvedShowstopper, preloadedPrior
+            reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection
           ), number);
           core.info(timings.pieceLine(number, pieces.length));
           return {review, evidenceRequests: 0, followedUp: false};
@@ -181,7 +187,7 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
       const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
       const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode,
         (requests) => timings.time("evidence", () => executeEvidenceRequests(git, owner, repo, headRef, requests), number),
-        reviewBudget, timings, number, council, reviewRound, hasUnresolvedShowstopper, preloadedPrior);
+        reviewBudget, timings, number, council, reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection);
       core.info(timings.pieceLine(number, pieces.length));
       return result;
     }),
@@ -196,7 +202,7 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
   const evidenceRequests = reviews.reduce((total, review) => total + review.evidenceRequests, 0);
   const findings = await timings.time("final-gate", () => runFinalGate({
     llm, reviews: candidateReviews, diff: reviewDiff, contractEvidence, priorRobinFindings, reviewInstructions,
-    git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper,
+    git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper, incrementalSection,
   }));
   const jevSummary: ReviewJevSummary | undefined = jev && jevStartStats ? {
     mode: jev.mode,
@@ -218,11 +224,13 @@ async function runReview(
   effortOverride?: ReasoningEffort,
   reviewRound = 1,
   hasUnresolvedShowstopper = false,
-  priorRobinFindings = ""
+  priorRobinFindings = "",
+  incrementalSection = ""
 ) {
   const systemPrompt = getReviewPrompt(reviewInstructions, reviewRound, hasUnresolvedShowstopper);
   const userContent = [
     buildReviewInput(diff, context),
+    reviewRound >= 2 && incrementalSection,
     reviewRound >= 2 && priorRobinFindings.trim() && `PRIOR ROBIN FINDINGS (recheck only these and changed lines):\n${priorRobinFindings}`,
     focusInstructions && `REVIEW FOCUS:\n${focusInstructions}`,
   ].filter(Boolean).join("\n\n");
@@ -239,18 +247,19 @@ async function discoverSinglePass(
   effortOverride?: ReasoningEffort,
   reviewRound = 1,
   hasUnresolvedShowstopper = false,
-  priorRobinFindings = ""
+  priorRobinFindings = "",
+  incrementalSection = ""
 ): Promise<StructuredReview> {
   const focus = "Look for concrete bugs, broken contracts, regressions, and security or data-loss issues introduced by this diff.";
   const response = await runReview(
     llm, diff, reviewInstructions, jsonResponseMode, context, focus, effortOverride,
-    reviewRound, hasUnresolvedShowstopper, priorRobinFindings
+    reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection
   );
   const parsed = ReviewParser.parseDetailed(response.content);
   if (!shouldRetryStructuredReview(parsed.findings, parsed.usedJson)) return parsed.findings;
   return ReviewParser.parse((await runReview(
     llm, diff, reviewInstructions, true, context, `${focus}\n\nReturn ONLY a single valid JSON object.`, effortOverride,
-    reviewRound, hasUnresolvedShowstopper, priorRobinFindings
+    reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection
   )).content);
 }
 
@@ -267,18 +276,19 @@ async function discoverPiece(
   council?: CouncilSeat,
   reviewRound = 1,
   hasUnresolvedShowstopper = false,
-  priorRobinFindings = ""
+  priorRobinFindings = "",
+  incrementalSection = ""
 ): Promise<{review: StructuredReview; evidenceRequests: number; followedUp: boolean}> {
   const completeWith = (seat: ChatSeat) => async (instructions: string) => {
     const response = await runReview(
       seat, diff, reviewInstructions, jsonResponseMode, context, instructions, undefined,
-      reviewRound, hasUnresolvedShowstopper, priorRobinFindings
+      reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection
     );
     const parsed = ReviewParser.parseDetailed(response.content);
     if (!shouldRetryStructuredReview(parsed.findings, parsed.usedJson)) return parsed.findings;
     return ReviewParser.parse((await runReview(
       seat, diff, reviewInstructions, true, context, `${instructions}\n\nReturn ONLY a single valid JSON object.`, undefined,
-      reviewRound, hasUnresolvedShowstopper, priorRobinFindings
+      reviewRound, hasUnresolvedShowstopper, priorRobinFindings, incrementalSection
     )).content);
   };
   const complete = completeWith(llm);
@@ -312,8 +322,9 @@ async function runFinalGate(input: {
   jevCounts: {gateApproved: number; gateRejected: number; gateEscalated: number; dedupDropped: number};
   reviewRound: number;
   hasUnresolvedShowstopper: boolean;
+  incrementalSection: string;
 }): Promise<StructuredReview> {
-  const {llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper} = input;
+  const {llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper, incrementalSection} = input;
   const allCandidates = buildPrecisionCandidates(reviews);
   const candidates = filterCandidatesForRound(allCandidates, reviewRound);
   core.info(`Precision gate: ${candidates.length} candidates${candidates.length !== allCandidates.length ? ` (filtered from ${allCandidates.length} for round ${reviewRound})` : ""}`);
@@ -399,6 +410,7 @@ async function runFinalGate(input: {
       JSON.stringify(gateCandidates),
       contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${wrapContractSearchEvidence(contractEvidence)}`,
       priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
+      incrementalSection,
       `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, gateCandidates.map(({finding}) => finding))}`,
     ].filter(Boolean).join("\n\n");
     const councilVote = council && (async () => {
@@ -454,6 +466,28 @@ async function runFinalGate(input: {
   enforceRoundSeverityScope(precise, reviewRound);
   deduplicateFindings(precise);
   return precise;
+}
+
+function formatIncrementalSection(
+  lastReviewedSha: string | undefined,
+  headRef: string,
+  incrementalDiff: string | undefined,
+  incrementalDiffNote: string | undefined
+): string {
+  const range = lastReviewedSha ? `${lastReviewedSha.slice(0, 7)}..${headRef.slice(0, 7)}` : "previous review..head";
+  if (incrementalDiff && incrementalDiff.trim()) {
+    const annotated = annotateDiffWithLineNumbers(incrementalDiff);
+    return [
+      `CHANGES SINCE PREVIOUS ROBIN REVIEW (${range} — focus recheck on these changes and prior findings):`,
+      "```diff",
+      annotated,
+      "```",
+    ].join("\n");
+  }
+  if (incrementalDiffNote && incrementalDiffNote.trim()) {
+    return `CHANGES SINCE PREVIOUS ROBIN REVIEW (${range}):\n${incrementalDiffNote.trim()}`;
+  }
+  return "";
 }
 
 function filterCandidatesForRound(candidates: PrecisionCandidate[], reviewRound: number): PrecisionCandidate[] {

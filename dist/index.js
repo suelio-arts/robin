@@ -3131,10 +3131,14 @@ async function run() {
                 incrementalDiffNote = inc.unavailableReason;
                 if (inc.diff.trim()) {
                     const { filtered: filteredInc } = (0, diff_filter_1.filterDiff)(inc.diff, repoConfig.skipPaths || []);
-                    const effectiveInc = filteredInc.trim() ? filteredInc : inc.diff;
-                    incrementalDiff = effectiveInc.length > maxDiffSize
-                        ? effectiveInc.slice(0, maxDiffSize) + "\n\n[... Incremental diff truncated due to size limit]"
-                        : effectiveInc;
+                    if (filteredInc.trim()) {
+                        incrementalDiff = filteredInc.length > maxDiffSize
+                            ? filteredInc.slice(0, maxDiffSize) + "\n\n[... Incremental diff truncated due to size limit]"
+                            : filteredInc;
+                    }
+                    else {
+                        incrementalDiffNote = "No reviewable lines changed since the previous review (all changed files matched skip paths).";
+                    }
                 }
             }
             const timings = new review_timing_1.ReviewTimings();

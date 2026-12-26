@@ -281,10 +281,13 @@ async function run(): Promise<void> {
         incrementalDiffNote = inc.unavailableReason;
         if (inc.diff.trim()) {
           const {filtered: filteredInc} = filterDiff(inc.diff, repoConfig.skipPaths || []);
-          const effectiveInc = filteredInc.trim() ? filteredInc : inc.diff;
-          incrementalDiff = effectiveInc.length > maxDiffSize
-            ? effectiveInc.slice(0, maxDiffSize) + "\n\n[... Incremental diff truncated due to size limit]"
-            : effectiveInc;
+          if (filteredInc.trim()) {
+            incrementalDiff = filteredInc.length > maxDiffSize
+              ? filteredInc.slice(0, maxDiffSize) + "\n\n[... Incremental diff truncated due to size limit]"
+              : filteredInc;
+          } else {
+            incrementalDiffNote = "No reviewable lines changed since the previous review (all changed files matched skip paths).";
+          }
         }
       }
       const timings = new ReviewTimings();

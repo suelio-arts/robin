@@ -191,3 +191,200 @@ describe("reviewPieces", () => {
     expect(pieces.join("")).toBe(diff);
   });
 });
+
+describe("review round policy", () => {
+  const sampleDiff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
+  const git = {getFileContent: async () => "", getTreePaths: async () => [], searchPaths: async () => []};
+
+  it("injects round 2 recheck-only scope into discovery and final gate and omits low/suggestions", async () => {
+    const seen: Array<{stage: string; system: string; input: string}> = [];
+    const llm = {
+      chatCompletion: async (system: string, input: string) => {
+        const stage = currentStage()?.stage ?? "unknown";
+        seen.push({stage, system, input});
+        if (stage === "final-gate") {
+          const proof = {trigger: "call", path: "changed line", impact: "failure", evidence: "exact diff"};
+          return {content: JSON.stringify({approved: {c1: proof, c2: proof}, rejected: {}, already_reported: {}})};
+        }
+        return {
+          content: JSON.stringify({
+            summary: "",
+            high: [{file: "a.ts", line: 1, description: "High bug"}],
+            medium: [{file: "a.ts", line: 1, description: "Medium bug"}],
+            low: [{file: "a.ts", line: 1, description: "Nit"}],
+            suggestions: [{file: "a.ts", line: 1, description: "Style suggestion"}],
+          }),
+        };
+      },
+    } as unknown as LLMClient;
+
+    const result = await runReviewCore({
+      git, owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff: sampleDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      reviewRound: 2, hasUnresolvedShowstopper: false,
+      loadPriorFindings: async () => "a.ts:1: **Robin** — :warning: MEDIUM\n\nPrior medium finding",
+    });
+
+    expect(result.capped).toBeUndefined();
+    const discovery = seen.filter((s) => s.stage === "discovery");
+    const gate = seen.filter((s) => s.stage === "final-gate");
+    expect(discovery.length).toBeGreaterThan(0);
+    expect(gate).toHaveLength(1);
+    for (const call of discovery) {
+      expect(call.system).toContain("FOLLOW-UP REVIEW ROUND 2");
+      expect(call.system).toContain("ONLY recheck the prior Robin findings and lines changed");
+      expect(call.input).toContain("Prior medium finding");
+    }
+    expect(gate[0].system).toContain("FOLLOW-UP REVIEW ROUND 2");
+    expect(gate[0].input).not.toContain("Style suggestion");
+    expect(result.findings.high).toHaveLength(1);
+    expect(result.findings.medium).toHaveLength(1);
+    expect(result.findings.low).toHaveLength(0);
+    expect(result.findings.suggestions).toHaveLength(0);
+  });
+
+  it("restricts round 3 to showstoppers (high) only", async () => {
+    const seen: Array<{stage: string; system: string; input: string}> = [];
+    const llm = {
+      chatCompletion: async (system: string, input: string) => {
+        const stage = currentStage()?.stage ?? "unknown";
+        seen.push({stage, system, input});
+        if (stage === "final-gate") {
+          const proof = {trigger: "call", path: "changed line", impact: "failure", evidence: "exact diff"};
+          return {content: JSON.stringify({approved: {c1: proof}, rejected: {}, already_reported: {}})};
+        }
+        return {
+          content: JSON.stringify({
+            summary: "",
+            high: [{file: "a.ts", line: 1, description: "Showstopper bug"}],
+            medium: [{file: "a.ts", line: 1, description: "Non-blocking medium"}],
+            low: [{file: "a.ts", line: 1, description: "Nit"}],
+            suggestions: [],
+          }),
+        };
+      },
+    } as unknown as LLMClient;
+
+    const result = await runReviewCore({
+      git, owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff: sampleDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      reviewRound: 3, hasUnresolvedShowstopper: false,
+      loadPriorFindings: async () => "a.ts:1: **Robin** — :rotating_light: HIGH\n\nPrior high",
+    });
+
+    const discovery = seen.filter((s) => s.stage === "discovery");
+    const gate = seen.filter((s) => s.stage === "final-gate");
+    expect(discovery[0].system).toContain("FOLLOW-UP REVIEW ROUND 3");
+    expect(discovery[0].system).toContain("showstoppers (`high` severity) ONLY");
+    expect(gate[0].system).toContain("FOLLOW-UP REVIEW ROUND 3");
+    expect(gate[0].input).not.toContain("Non-blocking medium");
+    expect(result.findings.high).toHaveLength(1);
+    expect(result.findings.medium).toHaveLength(0);
+    expect(result.findings.low).toHaveLength(0);
+    expect(result.findings.suggestions).toHaveLength(0);
+  });
+
+  it("caps review at round >3 without LLM calls when no unresolved showstopper exists", async () => {
+    const chatCompletion = jest.fn();
+    const llm = {chatCompletion} as unknown as LLMClient;
+
+    const result = await runReviewCore({
+      git, owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff: sampleDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      reviewRound: 4, hasUnresolvedShowstopper: false,
+      loadPriorFindings: async () => "",
+    });
+
+    expect(chatCompletion).not.toHaveBeenCalled();
+    expect(result.capped).toBe(true);
+    expect(result.pieces).toBe(0);
+    expect(result.findings.high).toHaveLength(0);
+    expect(result.findings.summary).toContain("3-round review cap");
+  });
+
+  it("allows round >3 showstopper-only recheck when an unresolved high showstopper remains", async () => {
+    const seen: Array<{stage: string; system: string}> = [];
+    const llm = {
+      chatCompletion: async (system: string) => {
+        const stage = currentStage()?.stage ?? "unknown";
+        seen.push({stage, system});
+        if (stage === "final-gate") {
+          const proof = {trigger: "call", path: "changed line", impact: "failure", evidence: "exact diff"};
+          return {content: JSON.stringify({approved: {c1: proof}, rejected: {}, already_reported: {}})};
+        }
+        return {
+          content: JSON.stringify({
+            summary: "",
+            high: [{file: "a.ts", line: 1, description: "Still-present showstopper"}],
+            medium: [{file: "a.ts", line: 1, description: "Should be dropped"}],
+            low: [],
+            suggestions: [],
+          }),
+        };
+      },
+    } as unknown as LLMClient;
+
+    const result = await runReviewCore({
+      git, owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff: sampleDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      reviewRound: 4, hasUnresolvedShowstopper: true,
+      loadPriorFindings: async () => "a.ts:1: **Robin** — :rotating_light: HIGH\n\nUnresolved showstopper",
+    });
+
+    expect(result.capped).toBeUndefined();
+    expect(seen.some((s) => s.stage === "discovery" && s.system.includes("FOLLOW-UP REVIEW ROUND 4"))).toBe(true);
+    expect(seen.some((s) => s.stage === "final-gate" && s.system.includes("FOLLOW-UP REVIEW ROUND 4"))).toBe(true);
+    expect(result.findings.high).toHaveLength(1);
+    expect(result.findings.medium).toHaveLength(0);
+  });
+
+  it("injects lastReviewedSha incremental diff into round 2+ discovery and final gate", async () => {
+    const seen: Array<{stage: string; input: string}> = [];
+    const llm = {
+      chatCompletion: async (_system: string, input: string) => {
+        const stage = currentStage()?.stage ?? "unknown";
+        seen.push({stage, input});
+        if (stage === "final-gate") {
+          const proof = {trigger: "call", path: "changed line", impact: "failure", evidence: "exact diff"};
+          return {content: JSON.stringify({approved: {c1: proof}, rejected: {}, already_reported: {}})};
+        }
+        return {
+          content: JSON.stringify({
+            summary: "",
+            high: [{file: "a.ts", line: 1, description: "Regression in fix"}],
+            medium: [],
+            low: [],
+            suggestions: [],
+          }),
+        };
+      },
+    } as unknown as LLMClient;
+
+    const prevSha = "1111111222222233333334444444555555566666";
+    const headSha = "aaaaaaa222222233333334444444555555566666";
+    const incDiff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-prevFix\n+newFix\n";
+
+    await runReviewCore({
+      git, owner: "o", repo: "r", baseRef: "base", headRef: headSha,
+      reviewDiff: sampleDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      reviewRound: 2, hasUnresolvedShowstopper: false,
+      lastReviewedSha: prevSha,
+      incrementalDiff: incDiff,
+      loadPriorFindings: async () => "a.ts:1: **Robin** — :rotating_light: HIGH\n\nPrior issue",
+    });
+
+    const discovery = seen.filter((s) => s.stage === "discovery");
+    const gate = seen.filter((s) => s.stage === "final-gate");
+    expect(discovery.length).toBeGreaterThan(0);
+    expect(gate).toHaveLength(1);
+    for (const call of [...discovery, ...gate]) {
+      expect(call.input).toContain("CHANGES SINCE PREVIOUS ROBIN REVIEW (1111111..aaaaaaa");
+      expect(call.input).toContain("+newFix");
+    }
+  });
+});

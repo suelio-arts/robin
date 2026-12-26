@@ -36,6 +36,8 @@ const T3_PROVIDERS: Record<T3Instance, string> = {
   antigravity: "antigravity",
 };
 const SUBSCRIPTION_FAMILIES: Record<string, {instance: T3Instance; model: string}> = {
+  "astra-6.3": {instance: "codex", model: "gpt-6.3-astra"},
+  "astra-6.3-personal": {instance: "codex-personal", model: "gpt-6.3-astra"},
   "sol-6.2": {instance: "codex", model: "gpt-6.2-sol"},
   "luna-6": {instance: "codex", model: "gpt-6-luna"},
   "luna-6-personal": {instance: "codex-personal", model: "gpt-6-luna"},

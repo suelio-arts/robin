@@ -1,7 +1,7 @@
 import { Octokit } from "@octokit/rest";
 import * as core from "@actions/core";
 import { StructuredReview, ReviewFinding } from "./review-parser";
-import { OutcomeCounts, ZERO_COUNTS, appendOutcomeMarker, buildOutcomeMarker } from "./outcome";
+import { OutcomeCounts, ZERO_COUNTS, appendOutcomeMarker, buildOutcomeMarker, parseOutcomeMarker } from "./outcome";
 
 /** Marker present in every Robin review body; used to recognize Robin's own reviews. */
 export const ROBIN_SIGNATURE = ":bow_and_arrow: Robin";
@@ -417,6 +417,51 @@ export class GitHubReviewer {
   }
 }
 
+export interface PriorRobinState {
+  findings: string;
+  priorRoundCount: number;
+  hasUnresolvedShowstopper: boolean;
+  lastReviewedSha?: string;
+}
+
+const HIGH_SEVERITY_COMMENT_PATTERN = /(?::rotating_light:|🚨)\s*HIGH\b|^\*\*Robin\*\*\s+—\s+.*?\bHIGH\b/m;
+const BODY_HIGH_COUNT_PATTERN = /(?::rotating_light:|🚨)\s*\*\*(\d+)\s+High\*\*/i;
+
+export function isHighSeverityComment(body: string | undefined): boolean {
+  return Boolean(body && HIGH_SEVERITY_COMMENT_PATTERN.test(body));
+}
+
+export function isCompletedRobinReview(body: string | null | undefined): boolean {
+  if (!body || !body.includes(ROBIN_SIGNATURE)) return false;
+  const marker = parseOutcomeMarker(body);
+  if (marker) return marker.outcome === "reviewed";
+  return !body.includes("Review Failed") && !body.includes("Nothing to review");
+}
+
+function parseBodyHighCount(body: string | null | undefined): number {
+  if (!body) return 0;
+  const marker = parseOutcomeMarker(body);
+  if (marker?.counts) return marker.counts.high;
+  const match = BODY_HIGH_COUNT_PATTERN.exec(body);
+  return match ? Number(match[1]) : 0;
+}
+
+/** Extract High findings that could not be posted inline from a Robin review body. */
+export function extractBodyHighFindings(body: string | null | undefined): string[] {
+  if (!body) return [];
+  const heading = "Findings Not Posted Inline";
+  const start = body.indexOf(heading);
+  if (start === -1) return [];
+  const afterHeading = body.slice(start + heading.length);
+  const footerIndex = afterHeading.indexOf("\n---");
+  const section = (footerIndex === -1 ? afterHeading : afterHeading.slice(0, footerIndex)).trim();
+  if (!section) return [];
+  return section
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter((block) => /^(?::rotating_light:|🚨)(?:\s|$)/.test(block));
+}
+
 /** Prior Robin findings, minus any whose thread a human has resolved. */
 export function formatPriorFindings(
   comments: Array<{id: number; path?: string; line?: number | null; body?: string; pull_request_review_id?: number | null}>,
@@ -429,4 +474,61 @@ export function formatPriorFindings(
     .map(({path, line, body}) => `${path}:${line || 0}: ${body}`)
     .join("\n\n")
     .slice(-30000);
+}
+
+/** Summarize prior Robin reviews: unresolved findings, completed round count, unresolved High showstoppers, and last reviewed SHA. */
+export function summarizePriorRobinReviews(
+  reviews: Array<{id: number; body?: string | null; commit_id?: string | null}>,
+  comments: Array<{id: number; path?: string; line?: number | null; body?: string; pull_request_review_id?: number | null}>,
+  resolvedCommentIds: Set<number>
+): PriorRobinState {
+  const robinReviewIds = new Set(
+    reviews
+      .filter(({body}) => (body || "").includes(ROBIN_SIGNATURE))
+      .map(({id}) => id)
+  );
+  const completedReviews = reviews.filter(({body}) => isCompletedRobinReview(body));
+  const priorRoundCount = completedReviews.length;
+  if (robinReviewIds.size === 0) {
+    return {findings: "", priorRoundCount: 0, hasUnresolvedShowstopper: false};
+  }
+  const unresolvedComments = comments
+    .filter(({pull_request_review_id: id}) => id !== null && id !== undefined && robinReviewIds.has(id))
+    .filter(({id}) => !resolvedCommentIds.has(id));
+  const hasUnresolvedInlineHigh = unresolvedComments.some(({body}) => isHighSeverityComment(body));
+
+  const latestCompleted = completedReviews[completedReviews.length - 1];
+  const lastReviewedSha = latestCompleted?.commit_id
+    || parseOutcomeMarker(latestCompleted?.body || "")?.head
+    || undefined;
+
+  let hasUnresolvedBodyHigh = false;
+  let bodyHighFindings: string[] = [];
+  if (latestCompleted) {
+    const latestHighCount = parseBodyHighCount(latestCompleted.body);
+    const inlineHighOnLatest = comments.filter(
+      ({pull_request_review_id: id, body}) => id === latestCompleted.id && isHighSeverityComment(body)
+    ).length;
+    bodyHighFindings = extractBodyHighFindings(latestCompleted.body);
+    hasUnresolvedBodyHigh = latestHighCount > inlineHighOnLatest || bodyHighFindings.length > 0;
+  }
+
+  let findings = formatPriorFindings(comments, robinReviewIds, resolvedCommentIds);
+  if (hasUnresolvedBodyHigh) {
+    const extraBlocks = bodyHighFindings.length > 0
+      ? bodyHighFindings
+      : [`(Review body reported unresolved High showstopper on ${(lastReviewedSha || "previous head").slice(0, 7)})`];
+    const missing = extraBlocks.filter((block) => !findings.includes(block));
+    if (missing.length > 0) {
+      const bodySection = missing.map((block) => `[Review body HIGH]: ${block}`).join("\n\n");
+      findings = [findings, bodySection].filter(Boolean).join("\n\n").slice(-30000);
+    }
+  }
+
+  return {
+    findings,
+    priorRoundCount,
+    hasUnresolvedShowstopper: hasUnresolvedInlineHigh || hasUnresolvedBodyHigh,
+    ...(lastReviewedSha ? {lastReviewedSha} : {}),
+  };
 }

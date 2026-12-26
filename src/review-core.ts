@@ -8,7 +8,7 @@ import { ReviewFinding, ReviewParser, StructuredReview } from "./review-parser";
 import { shouldRetryStructuredReview } from "./review-retry";
 import { chunkDiffByFile, splitDiffIntoFiles } from "./diff-filter";
 import { annotateDiffWithLineNumbers } from "./diff-annotate";
-import { PRECISION_INSTRUCTIONS, getReviewPrompt } from "./prompts/review-prompts";
+import { MAX_REVIEW_ROUNDS, PRECISION_INSTRUCTIONS, getReviewPrompt, getRoundScopeInstructions } from "./prompts/review-prompts";
 import { buildFileContext } from "./review-context";
 import { buildPrecisionCandidates, mergeCouncilVerdicts, PrecisionCandidate, retainAllCandidates, selectApprovedCandidates } from "./precision-gate";
 import { buildContractSearchEvidence, changedHeadPaths, extractChangedContractQueries, wrapContractSearchEvidence } from "./contract-discovery";
@@ -71,6 +71,8 @@ export interface ReviewCoreInput {
   council?: CouncilSeat;
   jev?: ReviewJevOptions;
   loadPriorFindings: () => Promise<string>;
+  reviewRound?: number;
+  hasUnresolvedShowstopper?: boolean;
   timings: ReviewTimings;
 }
 
@@ -80,6 +82,7 @@ export interface ReviewCoreResult {
   evidenceRequests: number;
   usedFollowups: number;
   jevSummary?: ReviewJevSummary;
+  capped?: boolean;
 }
 
 /**
@@ -120,14 +123,36 @@ export function reviewPieces(reviewDiff: string, maxDiffSize: number): string[] 
 /** Discovery on every piece, then one precision gate over all candidates. Posts nothing. */
 export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreResult> {
   const {git, owner, repo, baseRef, headRef, reviewDiff, reviewInstructions, jsonResponseMode, llm, council, jev, timings} = input;
+  const reviewRound = input.reviewRound ?? 1;
+  const hasUnresolvedShowstopper = input.hasUnresolvedShowstopper ?? false;
+  if (reviewRound > MAX_REVIEW_ROUNDS && !hasUnresolvedShowstopper) {
+    core.info(`Round cap reached (round ${reviewRound} > ${MAX_REVIEW_ROUNDS}) with no unresolved showstoppers; skipping LLM discovery.`);
+    return {
+      findings: {
+        summary: `Robin reached the ${MAX_REVIEW_ROUNDS}-round review cap (round ${reviewRound}) with no unresolved showstoppers.`,
+        high: [],
+        medium: [],
+        low: [],
+        suggestions: [],
+        rawResponse: "",
+      },
+      pieces: 0,
+      evidenceRequests: 0,
+      usedFollowups: 0,
+      capped: true,
+    };
+  }
   const pieces = reviewPieces(reviewDiff, input.maxDiffSize);
   const reviewedPaths = changedHeadPaths(reviewDiff);
   const reviewBudget = new ReviewBudget(Math.min(4, Math.max(1, Math.ceil(pieces.length / 2))), Date.now() + 205_000);
   const jevStartStats = jev ? {...jev.client.stats} : undefined;
   const jevCounts = {skippedPieces: 0, singlePassPieces: 0, fullPieces: 0, gateApproved: 0, gateRejected: 0, gateEscalated: 0, dedupDropped: 0};
   const emptyReview: StructuredReview = {summary: "", high: [], medium: [], low: [], suggestions: [], rawResponse: ""};
-  // Prior findings and contract evidence need no piece results, so they load while pieces run.
-  const [reviews, priorRobinFindings, contractEvidence] = await Promise.all([
+  const preloadedPrior = reviewRound >= 2
+    ? await timings.time("prior-findings", input.loadPriorFindings)
+    : undefined;
+  // On round 1, prior findings and contract evidence need no piece results, so they load while pieces run.
+  const [reviews, loadedPrior, contractEvidence] = await Promise.all([
     mapPool(pieces, input.pieceConcurrency, async (piece, index) => {
       const number = index + 1;
       if (jev?.mode === "full") {
@@ -144,7 +169,8 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
           jevCounts.singlePassPieces += 1;
           const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
           const review = await timings.time("discovery", () => discoverSinglePass(
-            llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined
+            llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined,
+            reviewRound, hasUnresolvedShowstopper, preloadedPrior
           ), number);
           core.info(timings.pieceLine(number, pieces.length));
           return {review, evidenceRequests: 0, followedUp: false};
@@ -155,21 +181,22 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
       const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
       const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode,
         (requests) => timings.time("evidence", () => executeEvidenceRequests(git, owner, repo, headRef, requests), number),
-        reviewBudget, timings, number, council);
+        reviewBudget, timings, number, council, reviewRound, hasUnresolvedShowstopper, preloadedPrior);
       core.info(timings.pieceLine(number, pieces.length));
       return result;
     }),
-    timings.time("prior-findings", input.loadPriorFindings),
+    preloadedPrior !== undefined ? Promise.resolve(preloadedPrior) : timings.time("prior-findings", input.loadPriorFindings),
     timings.time("contract-evidence", () => buildContractSearchEvidence(
       git, owner, repo, headRef, extractChangedContractQueries(reviewDiff), reviewedPaths,
       {counterevidence: true, reviewedPaths}
     )),
   ]);
+  const priorRobinFindings = loadedPrior;
   const candidateReviews = reviews.map(({review}) => review);
   const evidenceRequests = reviews.reduce((total, review) => total + review.evidenceRequests, 0);
   const findings = await timings.time("final-gate", () => runFinalGate({
     llm, reviews: candidateReviews, diff: reviewDiff, contractEvidence, priorRobinFindings, reviewInstructions,
-    git, owner, repo, headRef, council, jev, jevCounts,
+    git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper,
   }));
   const jevSummary: ReviewJevSummary | undefined = jev && jevStartStats ? {
     mode: jev.mode,
@@ -188,11 +215,15 @@ async function runReview(
   jsonResponseMode: boolean,
   context = "",
   focusInstructions = "",
-  effortOverride?: ReasoningEffort
+  effortOverride?: ReasoningEffort,
+  reviewRound = 1,
+  hasUnresolvedShowstopper = false,
+  priorRobinFindings = ""
 ) {
-  const systemPrompt = getReviewPrompt(reviewInstructions);
+  const systemPrompt = getReviewPrompt(reviewInstructions, reviewRound, hasUnresolvedShowstopper);
   const userContent = [
     buildReviewInput(diff, context),
+    reviewRound >= 2 && priorRobinFindings.trim() && `PRIOR ROBIN FINDINGS (recheck only these and changed lines):\n${priorRobinFindings}`,
     focusInstructions && `REVIEW FOCUS:\n${focusInstructions}`,
   ].filter(Boolean).join("\n\n");
   core.info("Getting full code review...");
@@ -205,14 +236,21 @@ async function discoverSinglePass(
   context: string,
   reviewInstructions: string,
   jsonResponseMode: boolean,
-  effortOverride?: ReasoningEffort
+  effortOverride?: ReasoningEffort,
+  reviewRound = 1,
+  hasUnresolvedShowstopper = false,
+  priorRobinFindings = ""
 ): Promise<StructuredReview> {
   const focus = "Look for concrete bugs, broken contracts, regressions, and security or data-loss issues introduced by this diff.";
-  const response = await runReview(llm, diff, reviewInstructions, jsonResponseMode, context, focus, effortOverride);
+  const response = await runReview(
+    llm, diff, reviewInstructions, jsonResponseMode, context, focus, effortOverride,
+    reviewRound, hasUnresolvedShowstopper, priorRobinFindings
+  );
   const parsed = ReviewParser.parseDetailed(response.content);
   if (!shouldRetryStructuredReview(parsed.findings, parsed.usedJson)) return parsed.findings;
   return ReviewParser.parse((await runReview(
-    llm, diff, reviewInstructions, true, context, `${focus}\n\nReturn ONLY a single valid JSON object.`, effortOverride
+    llm, diff, reviewInstructions, true, context, `${focus}\n\nReturn ONLY a single valid JSON object.`, effortOverride,
+    reviewRound, hasUnresolvedShowstopper, priorRobinFindings
   )).content);
 }
 
@@ -226,14 +264,21 @@ async function discoverPiece(
   budget: ReviewBudget,
   timings: ReviewTimings,
   piece: number,
-  council?: CouncilSeat
+  council?: CouncilSeat,
+  reviewRound = 1,
+  hasUnresolvedShowstopper = false,
+  priorRobinFindings = ""
 ): Promise<{review: StructuredReview; evidenceRequests: number; followedUp: boolean}> {
   const completeWith = (seat: ChatSeat) => async (instructions: string) => {
-    const response = await runReview(seat, diff, reviewInstructions, jsonResponseMode, context, instructions);
+    const response = await runReview(
+      seat, diff, reviewInstructions, jsonResponseMode, context, instructions, undefined,
+      reviewRound, hasUnresolvedShowstopper, priorRobinFindings
+    );
     const parsed = ReviewParser.parseDetailed(response.content);
     if (!shouldRetryStructuredReview(parsed.findings, parsed.usedJson)) return parsed.findings;
     return ReviewParser.parse((await runReview(
-      seat, diff, reviewInstructions, true, context, `${instructions}\n\nReturn ONLY a single valid JSON object.`
+      seat, diff, reviewInstructions, true, context, `${instructions}\n\nReturn ONLY a single valid JSON object.`, undefined,
+      reviewRound, hasUnresolvedShowstopper, priorRobinFindings
     )).content);
   };
   const complete = completeWith(llm);
@@ -265,10 +310,13 @@ async function runFinalGate(input: {
   council?: CouncilSeat;
   jev?: ReviewJevOptions;
   jevCounts: {gateApproved: number; gateRejected: number; gateEscalated: number; dedupDropped: number};
+  reviewRound: number;
+  hasUnresolvedShowstopper: boolean;
 }): Promise<StructuredReview> {
-  const {llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts} = input;
-  const candidates = buildPrecisionCandidates(reviews);
-  core.info(`Precision gate: ${candidates.length} candidates`);
+  const {llm, reviews, diff, contractEvidence, priorRobinFindings, reviewInstructions, git, owner, repo, headRef, council, jev, jevCounts, reviewRound, hasUnresolvedShowstopper} = input;
+  const allCandidates = buildPrecisionCandidates(reviews);
+  const candidates = filterCandidatesForRound(allCandidates, reviewRound);
+  core.info(`Precision gate: ${candidates.length} candidates${candidates.length !== allCandidates.length ? ` (filtered from ${allCandidates.length} for round ${reviewRound})` : ""}`);
   const summary = "";
   if (candidates.length === 0) {
     if (council) council.gateVoted = true;
@@ -344,7 +392,8 @@ async function runFinalGate(input: {
     // When prior findings exist, every non-rejected candidate goes through the frontier gate so already_reported works.
     const gateCandidates = hasPriorFindings ? [...frontierCandidates, ...autoApproved] : frontierCandidates;
     if (hasPriorFindings) autoApproved = [];
-    const precisionPrompt = [reviewInstructions, PRECISION_INSTRUCTIONS].filter(Boolean).join("\n\n");
+    const roundScope = getRoundScopeInstructions(reviewRound, hasUnresolvedShowstopper);
+    const precisionPrompt = [reviewInstructions, PRECISION_INSTRUCTIONS, roundScope].filter(Boolean).join("\n\n");
     const precisionInput = [
       "CANDIDATES:",
       JSON.stringify(gateCandidates),
@@ -402,8 +451,25 @@ async function runFinalGate(input: {
     for (const c of combinedCandidates) precise[c.severity].push(c.finding);
   }
 
+  enforceRoundSeverityScope(precise, reviewRound);
   deduplicateFindings(precise);
   return precise;
+}
+
+function filterCandidatesForRound(candidates: PrecisionCandidate[], reviewRound: number): PrecisionCandidate[] {
+  if (reviewRound >= 3) return candidates.filter(({severity}) => severity === "high");
+  if (reviewRound === 2) return candidates.filter(({severity}) => severity === "high" || severity === "medium");
+  return candidates;
+}
+
+function enforceRoundSeverityScope(review: StructuredReview, reviewRound: number): void {
+  if (reviewRound >= 2) {
+    review.low = [];
+    review.suggestions = [];
+  }
+  if (reviewRound >= 3) {
+    review.medium = [];
+  }
 }
 
 function buildCandidateDiffEvidence(diff: string, findings: ReviewFinding[]): string {

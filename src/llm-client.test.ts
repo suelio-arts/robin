@@ -73,6 +73,14 @@ describe("LLMClient", () => {
   ];
   const codexEvents = [{type: "turn.completed", usage: {input_tokens: 100, cached_input_tokens: 40, output_tokens: 20, reasoning_output_tokens: 5}}];
   it.each([
+    ["astra-6.3-low-subscription", "codex", "codex", "gpt-6.3-astra", "low", codexEvents,
+      {inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, durationMs: 1500}],
+    ["astra-6.3-medium-subscription", "codex", "codex", "gpt-6.3-astra", "medium", codexEvents,
+      {inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, durationMs: 1500}],
+    ["astra-6.3-high-subscription", "codex", "codex", "gpt-6.3-astra", "high", codexEvents,
+      {inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, durationMs: 1500}],
+    ["astra-6.3-personal-medium-subscription", "codex-personal", "codex", "gpt-6.3-astra", "medium", codexEvents,
+      {inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, durationMs: 1500}],
     ["opus-5-6-low-subscription", "claudeAgent", "claude", "claude-opus-5-6", "low", claudeEvents,
       {inputTokens: 120, cachedInputTokens: 90, outputTokens: 5, reasoningOutputTokens: 0, durationMs: 1500}],
     ["sol-6.2-medium-subscription", "codex", "codex", "gpt-6.2-sol", "medium", codexEvents,
@@ -197,7 +205,7 @@ describe("LLMClient", () => {
 
 
   it("accepts only known subscription families at low, medium or high effort", () => {
-    for (const family of ["sol-6.2", "luna-6", "luna-6-personal", "opus-5-6", "sonnet-5-6", "gemini-4-carbon"]) {
+    for (const family of ["astra-6.3", "astra-6.3-personal", "sol-6.2", "luna-6", "luna-6-personal", "opus-5-6", "sonnet-5-6", "gemini-4-carbon"]) {
       for (const effort of ["low", "medium", "high"]) {
         expect(() => new LLMClient("rolly-agent", "", `${family}-${effort}-subscription`)).not.toThrow();
       }

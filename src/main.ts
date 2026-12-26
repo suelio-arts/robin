@@ -5,7 +5,7 @@ import { LLMClient } from "./llm-client";
 import { councilReceipt, createCouncilSeat } from "./council";
 import { type ChatSeat, createPrimarySeat, parseFallbackModels, primaryFallbackReceipt } from "./primary-seat";
 import { GitUtils } from "./git-utils";
-import { ROBIN_SIGNATURE, formatPriorFindings } from "./github-reviewer";
+import { PriorRobinState, ROBIN_SIGNATURE, summarizePriorRobinReviews } from "./github-reviewer";
 import { DEFAULT_LLM_TIMEOUT_MS, parseLLMTimeout } from "./config";
 import { filterDiff, isWhitespaceOnlyDiff, splitDiffIntoFiles } from "./diff-filter";
 import {
@@ -14,7 +14,7 @@ import {
   resolveMaxComments,
   resolveMaxDiffSize,
 } from "./repo-config";
-import { getSummaryPrompt, getHelpMessage } from "./prompts/review-prompts";
+import { MAX_REVIEW_ROUNDS, getSummaryPrompt, getHelpMessage } from "./prompts/review-prompts";
 import { ReviewerCommand, hasRequiredPermission, parseSlashCommand } from "./commands";
 import { isPullRequestReviewEvent, workflowDispatchPrNumber } from "./events";
 import {
@@ -271,14 +271,27 @@ async function run(): Promise<void> {
       });
       await show(statusLine.summarized(headSha));
     } else {
+      const prior = await loadPriorRobinFindings(octokit, owner, repo, prNumber);
+      const reviewRound = prior.priorRoundCount + 1;
+      core.info(`Review round: ${reviewRound} (prior completed reviews: ${prior.priorRoundCount}, unresolved showstopper: ${prior.hasUnresolvedShowstopper})`);
       const timings = new ReviewTimings();
-      const {findings, evidenceRequests, usedFollowups, jevSummary} = await runReviewCore({
+      const {findings, evidenceRequests, usedFollowups, jevSummary, capped} = await runReviewCore({
         git: gitUtils, owner, repo, baseRef, headRef, reviewDiff, maxDiffSize, pieceConcurrency: PIECE_CONCURRENCY,
         reviewInstructions, jsonResponseMode: useJsonMode, llm: primary, council,
         jev: jevClient && jevMode !== "off" ? {client: jevClient, mode: jevMode} : undefined,
         timings,
-        loadPriorFindings: () => loadPriorRobinFindings(octokit!, owner, repo, prNumber!),
+        reviewRound,
+        hasUnresolvedShowstopper: prior.hasUnresolvedShowstopper,
+        loadPriorFindings: async () => prior.findings,
       });
+      if (capped) {
+        const capReason = `${MAX_REVIEW_ROUNDS}-round review cap reached (round ${reviewRound}) with no unresolved showstoppers.`;
+        core.info(capReason);
+        await skip(capReason);
+        onJobCancelled = undefined;
+        core.info("Done.");
+        return;
+      }
       const metrics = primary.getMetrics();
       const timingReceipt = timings.receipt(seatCalls(primary, model, council));
       const fallbackReceipt = primaryFallbackReceipt(primary);
@@ -394,19 +407,19 @@ async function loadPriorRobinFindings(
   owner: string,
   repo: string,
   pullNumber: number
-): Promise<string> {
+): Promise<PriorRobinState> {
   const reviews = await octokit.paginate(octokit.rest.pulls.listReviews, {
     owner, repo, pull_number: pullNumber, per_page: 100,
   });
-  const ids = new Set(reviews
-    .filter(({body}) => (body || "").includes(ROBIN_SIGNATURE))
-    .map(({id}) => id));
-  if (ids.size === 0) return "";
+  const hasRobinReview = reviews.some(({body}) => (body || "").includes(ROBIN_SIGNATURE));
+  if (!hasRobinReview) {
+    return {findings: "", priorRoundCount: 0, hasUnresolvedShowstopper: false};
+  }
   const comments = await octokit.paginate(octokit.rest.pulls.listReviewComments, {
     owner, repo, pull_number: pullNumber, per_page: 100,
   });
   const resolved = await resolvedReviewCommentIds(octokit, owner, repo, pullNumber);
-  return formatPriorFindings(comments, ids, resolved);
+  return summarizePriorRobinReviews(reviews, comments, resolved);
 }
 
 /**

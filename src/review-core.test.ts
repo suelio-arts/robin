@@ -1,5 +1,5 @@
 import { MAX_REVIEW_PIECES, mapPool, reviewPieces, runReviewCore } from "./review-core";
-import { LLMClient } from "./llm-client";
+import { CompletionLengthError, LLMClient } from "./llm-client";
 import { createCouncilSeat } from "./council";
 import { createPrimarySeat } from "./primary-seat";
 import { SubscriptionLimitError } from "./subscription-limit";
@@ -386,5 +386,127 @@ describe("review round policy", () => {
       expect(call.input).toContain("CHANGES SINCE PREVIOUS ROBIN REVIEW (1111111..aaaaaaa");
       expect(call.input).toContain("+newFix");
     }
+  });
+});
+
+describe("review overflow splitting", () => {
+  const proof = {trigger: "call", path: "changed line", impact: "failure", evidence: "exact diff"};
+  const filesDiff = (files: string[]) => files.map((file) =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+new\n`).join("");
+  const candidateIds = (input: string) =>
+    [...new Set((input.match(/"id":"(c\d+)"/g) ?? []).map((match) => match.slice(6, -1)))];
+  const approveAll = (input: string) => JSON.stringify({
+    approved: Object.fromEntries(candidateIds(input).map((id) => [id, proof])),
+    rejected: {},
+    already_reported: {},
+  });
+
+  it("splits a multi-file piece on CompletionLengthError and merges findings from every file", async () => {
+    const files = Array.from({length: MAX_REVIEW_PIECES + 1}, (_, index) =>
+      `src/f${String(index).padStart(4, "0")}.ts`);
+    const first = files[0];
+    const last = files[files.length - 1];
+    const llm = {
+      chatCompletion: async (_system: string, input: string) => {
+        const stage = currentStage()?.stage;
+        if (stage === "final-gate") return {content: approveAll(input)};
+        if (input.includes(first) && input.includes(last)) {
+          throw new CompletionLengthError(`finish_reason='length' for ${first}..${last}`);
+        }
+        const file = input.includes(first) ? first : last;
+        return {content: JSON.stringify({summary: "", high: [], medium: [{
+          file, line: 1, description: `Concrete failure in ${file}`,
+        }], low: [], suggestions: []})};
+      },
+    } as unknown as LLMClient;
+
+    const result = await runReviewCore({
+      git: {getFileContent: async () => "", getTreePaths: async () => [], searchPaths: async () => []},
+      owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff: filesDiff(files), maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      loadPriorFindings: async () => "",
+    });
+
+    expect(result.pieces).toBe(1);
+    expect(result.findings.medium.map(({file}) => file).sort()).toEqual([first, last].sort());
+  });
+
+  it("recursively splits a single-file piece by hunks and merges every finding", async () => {
+    const header = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n";
+    const hunk = (name: string) => `@@ -1 +1 @@\n+const ${name} = "${"x".repeat(50)}";\n`;
+    const markers = ["first-hunk-change", "second-hunk-change", "third-hunk-change"];
+    const reviewDiff = header + markers.map(hunk).join("");
+    const llm = {
+      chatCompletion: async (_system: string, input: string) => {
+        const stage = currentStage()?.stage;
+        if (stage === "final-gate") return {content: approveAll(input)};
+        const present = markers.filter((marker) => input.includes(marker));
+        if (present.length > 1) throw new CompletionLengthError("finish_reason='length'");
+        return {content: JSON.stringify({summary: "", high: [], medium: present.map((marker) => ({
+          file: "a.ts", line: 1, description: `Finding ${marker}`,
+        })), low: [], suggestions: []})};
+      },
+    } as unknown as LLMClient;
+
+    const result = await runReviewCore({
+      git: {getFileContent: async () => "", getTreePaths: async () => [], searchPaths: async () => []},
+      owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      loadPriorFindings: async () => "",
+    });
+
+    expect(result.findings.medium.map(({description}) => description).sort())
+      .toEqual(markers.map((marker) => `Finding ${marker}`).sort());
+  });
+
+  it("fails fast with CompletionLengthError when a leaf cannot be split", async () => {
+    const llm = {
+      chatCompletion: async () => {
+        throw new CompletionLengthError("finish_reason='length'");
+      },
+    } as unknown as LLMClient;
+    const tiny = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n";
+
+    await expect(runReviewCore({
+      git: {getFileContent: async () => "", getTreePaths: async () => [], searchPaths: async () => []},
+      owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff: tiny, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      loadPriorFindings: async () => "",
+    })).rejects.toBeInstanceOf(CompletionLengthError);
+  });
+
+  it("splits precision gate candidates on CompletionLengthError and merges approved findings", async () => {
+    const reviewDiff = filesDiff(["a.ts", "b.ts"]);
+    let gateCalls = 0;
+    const llm = {
+      chatCompletion: async (_system: string, input: string) => {
+        const stage = currentStage()?.stage;
+        if (stage === "final-gate") {
+          gateCalls += 1;
+          const ids = candidateIds(input);
+          if (ids.length > 1) throw new CompletionLengthError("finish_reason='length'");
+          return {content: JSON.stringify({approved: Object.fromEntries(ids.map((id) => [id, proof])),
+            rejected: {}, already_reported: {}})};
+        }
+        const file = input.includes("a.ts") ? "a.ts" : "b.ts";
+        return {content: JSON.stringify({summary: "", high: [], medium: [{
+          file, line: 1, description: `Concrete failure in ${file}`,
+        }], low: [], suggestions: []})};
+      },
+    } as unknown as LLMClient;
+
+    const result = await runReviewCore({
+      git: {getFileContent: async () => "", getTreePaths: async () => [], searchPaths: async () => []},
+      owner: "o", repo: "r", baseRef: "base", headRef: "head",
+      reviewDiff, maxDiffSize: 50000, pieceConcurrency: 2,
+      reviewInstructions: "", jsonResponseMode: true, llm, timings: new ReviewTimings(),
+      loadPriorFindings: async () => "",
+    });
+
+    expect(gateCalls).toBe(3);
+    expect(result.findings.medium.map(({file}) => file).sort()).toEqual(["a.ts", "b.ts"]);
   });
 });

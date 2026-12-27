@@ -65,6 +65,18 @@ export const LOCAL_AGENT_COMPLETION_CONTRACT = [
   "Use only the evidence supplied in this prompt and return the requested response immediately.",
 ].join(" ");
 
+/** A completion that hit its output-token limit; callers can split the input and retry. */
+export class CompletionLengthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CompletionLengthError";
+  }
+}
+
+export function isCompletionLengthError(error: unknown): error is CompletionLengthError {
+  return error instanceof CompletionLengthError;
+}
+
 function deployErrorFromStderr(
   stderr: string,
   error: { killed?: boolean; signal?: NodeJS.Signals | null },
@@ -81,7 +93,11 @@ function deployErrorFromStderr(
     .split("\n")
     .map((part) => part.trim())
     .find((part) => part.startsWith("Robin Deploy completion failed:"));
-  if (line) return new Error(line);
+  if (line) {
+    return line.includes("finish_reason='length'") || line.includes('finish_reason="length"')
+      ? new CompletionLengthError(line)
+      : new Error(line);
+  }
   return new Error("Robin Deploy completion failed: unexpected completion script error.");
 }
 

@@ -1,4 +1,4 @@
-import { chunkDiffByFile, DEFAULT_SKIP_PATH_PATTERNS, filterDiff, isWhitespaceOnlyDiff, matchPathPattern, selectDiffFiles, shouldSkipPath } from "./diff-filter";
+import { chunkDiffByFile, DEFAULT_SKIP_PATH_PATTERNS, filterDiff, isWhitespaceOnlyDiff, matchPathPattern, selectDiffFiles, shouldSkipPath, splitDiffIntoFiles, splitPieceDiff } from "./diff-filter";
 
 describe("matchPathPattern", () => {
   it("matches lockfiles and dist paths", () => {
@@ -127,6 +127,48 @@ describe("chunkDiffByFile", () => {
     expect(chunks.every((chunk) => chunk.startsWith(header))).toBe(true);
     expect(chunks.every((chunk) => chunk.length <= header.length + 1)).toBe(true);
     expect(chunks.map((chunk) => chunk.slice(header.length)).join("")).toContain("+change");
+  });
+});
+
+describe("splitPieceDiff", () => {
+  const fileDiff = (name: string, body: string) =>
+    `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-${body}-old\n+${body}-new\n`;
+
+  it("partitions a multi-file piece into balanced halves with every file in exactly one half", () => {
+    const pieces = ["a.ts", "b.ts", "c.ts", "d.ts"].map((name, index) => fileDiff(name, `line-${index}-${"x".repeat(index * 10)}`));
+    const piece = pieces.join("");
+    const split = splitPieceDiff(piece);
+    expect(split).not.toBeNull();
+    const [left, right] = split!;
+    expect(left.length).toBeLessThan(piece.length);
+    expect(right.length).toBeLessThan(piece.length);
+    expect(left + right).toBe(piece);
+    expect(splitDiffIntoFiles(left).map(({path}) => path)).toEqual(["a.ts", "b.ts"]);
+    expect(splitDiffIntoFiles(right).map(({path}) => path)).toEqual(["c.ts", "d.ts"]);
+    expect([...splitDiffIntoFiles(left), ...splitDiffIntoFiles(right)].map(({content}) => content).join("")).toBe(piece);
+  });
+
+  it("splits a single oversized file by hunks into two shorter halves", () => {
+    const header = "diff --git a/large.ts b/large.ts\n--- a/large.ts\n+++ b/large.ts\n";
+    const hunk = (name: string) => `@@ -1 +1 @@\n+const ${name} = "${"x".repeat(60)}";\n`;
+    const piece = header + hunk("first") + hunk("second") + hunk("third");
+    const split = splitPieceDiff(piece);
+    expect(split).not.toBeNull();
+    const [left, right] = split!;
+    expect(left.length).toBeLessThan(piece.length);
+    expect(right.length).toBeLessThan(piece.length);
+    expect(left).toContain("const first");
+    expect(left).not.toContain("const third");
+    expect(right).toContain("const second");
+    expect(right).toContain("const third");
+    expect(left.startsWith(header)).toBe(true);
+    expect(right).toContain(header);
+  });
+
+  it("returns null for an indivisible single-file piece or empty input", () => {
+    expect(splitPieceDiff("")).toBeNull();
+    const tiny = "diff --git a/tiny.ts b/tiny.ts\n--- a/tiny.ts\n+++ b/tiny.ts\n@@ -1 +1 @@\n-a\n+b\n";
+    expect(splitPieceDiff(tiny)).toBeNull();
   });
 });
 

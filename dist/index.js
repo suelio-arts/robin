@@ -548,6 +548,7 @@ exports.selectDiffFiles = selectDiffFiles;
 exports.filterDiff = filterDiff;
 exports.isWhitespaceOnlyDiff = isWhitespaceOnlyDiff;
 exports.chunkDiffByFile = chunkDiffByFile;
+exports.splitPieceDiff = splitPieceDiff;
 const contract_discovery_1 = __nccwpck_require__(9972);
 exports.DEFAULT_SKIP_PATH_PATTERNS = [
     "**/package-lock.json",
@@ -652,6 +653,59 @@ function chunkDiffByFile(diff, maxChunkSize) {
     if (current)
         chunks.push(current);
     return chunks;
+}
+/**
+ * Splits a piece into two balanced, non-empty halves so an overflow can be
+ * retried without losing any changed file. Returns null when indivisible.
+ */
+function splitPieceDiff(piece) {
+    const files = splitDiffIntoFiles(piece);
+    if (files.length === 0)
+        return null;
+    if (files.length > 1) {
+        let bestIndex = 1;
+        let bestDelta = Infinity;
+        for (let k = 1; k < files.length; k++) {
+            const leftLen = files.slice(0, k).reduce((sum, file) => sum + file.content.length, 0);
+            const rightLen = files.slice(k).reduce((sum, file) => sum + file.content.length, 0);
+            const delta = Math.abs(leftLen - rightLen);
+            if (delta < bestDelta) {
+                bestDelta = delta;
+                bestIndex = k;
+            }
+        }
+        return [
+            files.slice(0, bestIndex).map(({ content }) => content).join(""),
+            files.slice(bestIndex).map(({ content }) => content).join(""),
+        ];
+    }
+    let chunks;
+    try {
+        chunks = chunkOversizedFile(files[0].content, Math.ceil(files[0].content.length / 2));
+    }
+    catch (error) {
+        if (error instanceof RangeError)
+            return null;
+        throw error;
+    }
+    if (chunks.length < 2)
+        return null;
+    let bestIndex = 1;
+    let bestDelta = Infinity;
+    for (let k = 1; k < chunks.length; k++) {
+        const leftLen = chunks.slice(0, k).reduce((sum, chunk) => sum + chunk.length, 0);
+        const rightLen = chunks.slice(k).reduce((sum, chunk) => sum + chunk.length, 0);
+        const delta = Math.abs(leftLen - rightLen);
+        if (delta < bestDelta) {
+            bestDelta = delta;
+            bestIndex = k;
+        }
+    }
+    const left = chunks.slice(0, bestIndex).join("");
+    const right = chunks.slice(bestIndex).join("");
+    if (!left || !right || left.length >= piece.length || right.length >= piece.length)
+        return null;
+    return [left, right];
 }
 function chunkOversizedFile(content, maxChunkSize) {
     const firstHunk = content.search(/^@@ /m);
@@ -2240,7 +2294,8 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.LLMClient = exports.LOCAL_AGENT_COMPLETION_CONTRACT = void 0;
+exports.LLMClient = exports.CompletionLengthError = exports.LOCAL_AGENT_COMPLETION_CONTRACT = void 0;
+exports.isCompletionLengthError = isCompletionLengthError;
 const llm_usage_1 = __nccwpck_require__(9292);
 const openai_1 = __nccwpck_require__(2583);
 const config_1 = __nccwpck_require__(4008);
@@ -2285,6 +2340,17 @@ exports.LOCAL_AGENT_COMPLETION_CONTRACT = [
     "Do not call tools, run commands, read files, browse, or inspect any repository.",
     "Use only the evidence supplied in this prompt and return the requested response immediately.",
 ].join(" ");
+/** A completion that hit its output-token limit; callers can split the input and retry. */
+class CompletionLengthError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "CompletionLengthError";
+    }
+}
+exports.CompletionLengthError = CompletionLengthError;
+function isCompletionLengthError(error) {
+    return error instanceof CompletionLengthError;
+}
 function deployErrorFromStderr(stderr, error, timeoutSeconds) {
     if (error.killed || error.signal === "SIGTERM" || error.signal === "SIGKILL") {
         return new Error(timeoutSeconds
@@ -2295,8 +2361,11 @@ function deployErrorFromStderr(stderr, error, timeoutSeconds) {
         .split("\n")
         .map((part) => part.trim())
         .find((part) => part.startsWith("Robin Deploy completion failed:"));
-    if (line)
-        return new Error(line);
+    if (line) {
+        return line.includes("finish_reason='length'") || line.includes('finish_reason="length"')
+            ? new CompletionLengthError(line)
+            : new Error(line);
+    }
     return new Error("Robin Deploy completion failed: unexpected completion script error.");
 }
 function runFile(file, args, options) {
@@ -4222,13 +4291,14 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.MAX_REVIEW_PIECES = exports.PIECE_CONCURRENCY = void 0;
+exports.MAX_REVIEW_PIECES = exports.MAX_OVERFLOW_SPLIT_DEPTH = exports.PIECE_CONCURRENCY = void 0;
 exports.formatJevReceipt = formatJevReceipt;
 exports.mapPool = mapPool;
 exports.reviewPieces = reviewPieces;
 exports.runReviewCore = runReviewCore;
 exports.seatCalls = seatCalls;
 const core = __importStar(__nccwpck_require__(7484));
+const llm_client_1 = __nccwpck_require__(3316);
 const subscription_limit_1 = __nccwpck_require__(3478);
 const council_1 = __nccwpck_require__(6178);
 const review_parser_1 = __nccwpck_require__(2141);
@@ -4246,6 +4316,23 @@ const jev_triage_1 = __nccwpck_require__(8029);
  * See the measured concurrency sweep in the phase-1 speed handoff (2026-11-14).
  */
 exports.PIECE_CONCURRENCY = 8;
+/** Bound recursive overflow splitting so an indivisible prompt cannot loop forever. */
+exports.MAX_OVERFLOW_SPLIT_DEPTH = 6;
+function mergeStructuredReviews(reviews, fallbackSummary) {
+    const candidates = (0, precision_gate_1.buildPrecisionCandidates)(reviews);
+    const summaries = reviews.map(({ summary }) => summary).filter((value) => value && value.trim());
+    const merged = {
+        summary: summaries.length > 0 ? summaries.join("\n") : (fallbackSummary ?? ""),
+        high: [],
+        medium: [],
+        low: [],
+        suggestions: [],
+        rawResponse: reviews.map(({ rawResponse }) => rawResponse).filter(Boolean).join("\n"),
+    };
+    for (const { severity, finding } of candidates)
+        merged[severity].push(finding);
+    return merged;
+}
 function formatJevReceipt(summary) {
     const triagePart = summary.mode === "full"
         ? ` · triage 0/1/2-pass=${summary.skippedPieces}/${summary.singlePassPieces}/${summary.fullPieces}`
@@ -4324,10 +4411,8 @@ async function runReviewCore(input) {
     const preloadedPrior = reviewRound >= 2
         ? await timings.time("prior-findings", input.loadPriorFindings)
         : undefined;
-    // On round 1, prior findings and contract evidence need no piece results, so they load while pieces run.
-    const [reviews, loadedPrior, contractEvidence] = await Promise.all([
-        mapPool(pieces, input.pieceConcurrency, async (piece, index) => {
-            const number = index + 1;
+    const reviewOnePiece = async (piece, number, depth) => {
+        try {
             if (jev?.mode === "full") {
                 const triage = await timings.time("jev-triage", () => (0, jev_triage_1.triagePieceWithJev)(jev.client, piece, "balanced"), number);
                 core.info(`Chunk ${number}/${pieces.length} jev-triage -> ${triage.passes} pass(es) [${triage.changeClass}, risk=${triage.risk.toFixed(2)}, pAdv=${triage.pAdversarial.toFixed(2)}${triage.reason ? `, ${triage.reason}` : ""}]`);
@@ -4337,20 +4422,43 @@ async function runReviewCore(input) {
                     return { review: emptyReview, evidenceRequests: 0, followedUp: false };
                 }
                 if (triage.passes === 1) {
-                    jevCounts.singlePassPieces += 1;
                     const context = await timings.time("context", () => (0, review_context_1.buildFileContext)(git, owner, repo, piece, baseRef, headRef), number);
                     const review = await timings.time("discovery", () => discoverSinglePass(llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined, reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection), number);
+                    jevCounts.singlePassPieces += 1;
                     core.info(timings.pieceLine(number, pieces.length));
                     return { review, evidenceRequests: 0, followedUp: false };
                 }
-                jevCounts.fullPieces += 1;
             }
             core.info(`Reviewing chunk ${number}/${pieces.length}...`);
             const context = await timings.time("context", () => (0, review_context_1.buildFileContext)(git, owner, repo, piece, baseRef, headRef), number);
             const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode, (requests) => timings.time("evidence", () => (0, evidence_loop_1.executeEvidenceRequests)(git, owner, repo, headRef, requests), number), reviewBudget, timings, number, council, reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection);
+            if (jev?.mode === "full")
+                jevCounts.fullPieces += 1;
             core.info(timings.pieceLine(number, pieces.length));
             return result;
-        }),
+        }
+        catch (error) {
+            if ((0, llm_client_1.isCompletionLengthError)(error) && depth < exports.MAX_OVERFLOW_SPLIT_DEPTH) {
+                const split = (0, diff_filter_1.splitPieceDiff)(piece);
+                if (split) {
+                    core.warning(`Chunk ${number}/${pieces.length} hit the completion token limit; splitting it into two halves (split depth ${depth + 1}/${exports.MAX_OVERFLOW_SPLIT_DEPTH}).`);
+                    const [left, right] = await Promise.all([
+                        reviewOnePiece(split[0], number, depth + 1),
+                        reviewOnePiece(split[1], number, depth + 1),
+                    ]);
+                    return {
+                        review: mergeStructuredReviews([left.review, right.review]),
+                        evidenceRequests: left.evidenceRequests + right.evidenceRequests,
+                        followedUp: left.followedUp || right.followedUp,
+                    };
+                }
+            }
+            throw error;
+        }
+    };
+    // On round 1, prior findings and contract evidence need no piece results, so they load while pieces run.
+    const [reviews, loadedPrior, contractEvidence] = await Promise.all([
+        mapPool(pieces, input.pieceConcurrency, async (piece, index) => reviewOnePiece(piece, index + 1, 0)),
         preloadedPrior !== undefined ? Promise.resolve(preloadedPrior) : timings.time("prior-findings", input.loadPriorFindings),
         timings.time("contract-evidence", () => (0, contract_discovery_1.buildContractSearchEvidence)(git, owner, repo, headRef, (0, contract_discovery_1.extractChangedContractQueries)(reviewDiff), reviewedPaths, { counterevidence: true, reviewedPaths })),
     ]);
@@ -4497,14 +4605,52 @@ async function runFinalGate(input) {
             autoApproved = [];
         const roundScope = (0, review_prompts_1.getRoundScopeInstructions)(reviewRound, hasUnresolvedShowstopper);
         const precisionPrompt = [reviewInstructions, review_prompts_1.PRECISION_INSTRUCTIONS, roundScope].filter(Boolean).join("\n\n");
-        const precisionInput = [
+        const buildPrecisionInput = (cands) => [
             "CANDIDATES:",
-            JSON.stringify(gateCandidates),
+            JSON.stringify(cands),
             contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${(0, contract_discovery_1.wrapContractSearchEvidence)(contractEvidence)}`,
             priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
             incrementalSection,
-            `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, gateCandidates.map(({ finding }) => finding))}`,
+            `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, cands.map(({ finding }) => finding))}`,
         ].filter(Boolean).join("\n\n");
+        const precisionInput = buildPrecisionInput(gateCandidates);
+        const runFrontierGate = async (cands, depth = 0) => {
+            const inputText = depth === 0 ? precisionInput : buildPrecisionInput(cands);
+            try {
+                let verdict = await llm.chatCompletion(precisionPrompt, inputText, true);
+                try {
+                    return (0, precision_gate_1.selectApprovedCandidates)(cands, verdict.content, summary);
+                }
+                catch {
+                    try {
+                        verdict = await llm.chatCompletion(`${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, inputText, true);
+                        return (0, precision_gate_1.selectApprovedCandidates)(cands, verdict.content, summary);
+                    }
+                    catch (error) {
+                        if (error instanceof subscription_limit_1.SubscriptionLimitError)
+                            throw error;
+                        if ((0, llm_client_1.isCompletionLengthError)(error))
+                            throw error;
+                        core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
+                        return (0, precision_gate_1.retainAllCandidates)(cands, summary, verdict.content);
+                    }
+                }
+            }
+            catch (error) {
+                if ((0, llm_client_1.isCompletionLengthError)(error) && cands.length > 1 && depth < exports.MAX_OVERFLOW_SPLIT_DEPTH) {
+                    const mid = Math.ceil(cands.length / 2);
+                    const left = cands.slice(0, mid);
+                    const right = cands.slice(mid);
+                    core.warning(`Precision gate hit the completion token limit with ${cands.length} candidates; splitting into ${left.length} and ${right.length}.`);
+                    const [leftReview, rightReview] = await Promise.all([
+                        runFrontierGate(left, depth + 1),
+                        runFrontierGate(right, depth + 1),
+                    ]);
+                    return mergeStructuredReviews([leftReview, rightReview], summary);
+                }
+                throw error;
+            }
+        };
         const councilVote = council && (async () => {
             try {
                 const vote = await (0, council_1.onCouncilSeat)(council, (seat) => seat.chatCompletion(precisionPrompt, precisionInput, true));
@@ -4517,25 +4663,10 @@ async function runFinalGate(input) {
                 return undefined;
             }
         })();
-        const [firstVerdict, vote] = await Promise.all([
-            llm.chatCompletion(precisionPrompt, precisionInput, true), councilVote,
+        const [gateReview, vote] = await Promise.all([
+            runFrontierGate(gateCandidates), councilVote,
         ]);
-        let verdict = firstVerdict;
-        try {
-            frontierReview = (0, precision_gate_1.selectApprovedCandidates)(gateCandidates, verdict.content, summary);
-        }
-        catch {
-            try {
-                verdict = await llm.chatCompletion(`${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, precisionInput, true);
-                frontierReview = (0, precision_gate_1.selectApprovedCandidates)(gateCandidates, verdict.content, summary);
-            }
-            catch (error) {
-                if (error instanceof subscription_limit_1.SubscriptionLimitError)
-                    throw error;
-                core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
-                frontierReview = (0, precision_gate_1.retainAllCandidates)(gateCandidates, summary, verdict.content);
-            }
-        }
+        frontierReview = gateReview;
         if (council && vote) {
             const merged = (0, precision_gate_1.mergeCouncilVerdicts)(frontierReview, vote);
             frontierReview = merged.review;

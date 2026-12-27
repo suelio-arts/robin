@@ -123,6 +123,55 @@ export function chunkDiffByFile(diff: string, maxChunkSize: number): string[] {
   return chunks;
 }
 
+/**
+ * Splits a piece into two balanced, non-empty halves so an overflow can be
+ * retried without losing any changed file. Returns null when indivisible.
+ */
+export function splitPieceDiff(piece: string): [string, string] | null {
+  const files = splitDiffIntoFiles(piece);
+  if (files.length === 0) return null;
+  if (files.length > 1) {
+    let bestIndex = 1;
+    let bestDelta = Infinity;
+    for (let k = 1; k < files.length; k++) {
+      const leftLen = files.slice(0, k).reduce((sum, file) => sum + file.content.length, 0);
+      const rightLen = files.slice(k).reduce((sum, file) => sum + file.content.length, 0);
+      const delta = Math.abs(leftLen - rightLen);
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        bestIndex = k;
+      }
+    }
+    return [
+      files.slice(0, bestIndex).map(({content}) => content).join(""),
+      files.slice(bestIndex).map(({content}) => content).join(""),
+    ];
+  }
+  let chunks: string[];
+  try {
+    chunks = chunkOversizedFile(files[0].content, Math.ceil(files[0].content.length / 2));
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+  if (chunks.length < 2) return null;
+  let bestIndex = 1;
+  let bestDelta = Infinity;
+  for (let k = 1; k < chunks.length; k++) {
+    const leftLen = chunks.slice(0, k).reduce((sum, chunk) => sum + chunk.length, 0);
+    const rightLen = chunks.slice(k).reduce((sum, chunk) => sum + chunk.length, 0);
+    const delta = Math.abs(leftLen - rightLen);
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      bestIndex = k;
+    }
+  }
+  const left = chunks.slice(0, bestIndex).join("");
+  const right = chunks.slice(bestIndex).join("");
+  if (!left || !right || left.length >= piece.length || right.length >= piece.length) return null;
+  return [left, right];
+}
+
 function chunkOversizedFile(content: string, maxChunkSize: number): string[] {
   const firstHunk = content.search(/^@@ /m);
   const header = firstHunk === -1 ? "" : content.slice(0, firstHunk);

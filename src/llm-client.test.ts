@@ -7,7 +7,7 @@ const EXPECTED_HOME = process.platform === "darwin" ? "/Users/rolly" : homedir()
 
 jest.mock("child_process", () => ({ execFile: jest.fn() }));
 
-import { LLMClient, LOCAL_AGENT_COMPLETION_CONTRACT } from "./llm-client";
+import { CompletionLengthError, isCompletionLengthError, LLMClient, LOCAL_AGENT_COMPLETION_CONTRACT } from "./llm-client";
 import { statusLine } from "./status";
 import { SubscriptionLimitError } from "./subscription-limit";
 
@@ -180,6 +180,40 @@ describe("LLMClient", () => {
     await expect(client.chatCompletion("system", "user")).rejects.toThrow(
       "Robin Deploy completion failed: unexpected completion script error."
     );
+  });
+
+  it("identifies Deploy completion length failures as CompletionLengthError", async () => {
+    const lengthReason = "Robin Deploy completion failed: Deploy API did not finish a nonempty text completion from the requested model (model='deepseek-ai/deepseek-v4.1-flash-1214', effort=high, finish_reason='length', content_len=71272, completion_tokens=32768, reasoning_tokens=16384)";
+    const doubleQuotedReason = lengthReason.replace("finish_reason='length'", 'finish_reason="length"');
+    const stopReason = lengthReason.replace("finish_reason='length'", "finish_reason='stop'");
+    mock.mockReset();
+    mock.mockImplementation((_file, _args, _options, callback: Callback) =>
+      callback(new Error("failed"), "", `${lengthReason}\n`));
+    const client = new LLMClient("rolly-agent", "", "deepseek-v4.1-flash-deploy");
+    await expect(client.chatCompletion("system", "user")).rejects.toBeInstanceOf(CompletionLengthError);
+    try {
+      await client.chatCompletion("system", "user");
+    } catch (error) {
+      expect(isCompletionLengthError(error)).toBe(true);
+      expect((error as Error).name).toBe("CompletionLengthError");
+      expect((error as Error).message).toBe(lengthReason);
+    }
+
+    mock.mockImplementation((_file, _args, _options, callback: Callback) =>
+      callback(new Error("failed"), "", `${doubleQuotedReason}\n`));
+    await expect(client.chatCompletion("system", "user")).rejects.toBeInstanceOf(CompletionLengthError);
+
+    mock.mockImplementation((_file, _args, _options, callback: Callback) =>
+      callback(new Error("failed"), "", `${stopReason}\n`));
+    await expect(client.chatCompletion("system", "user")).rejects.not.toBeInstanceOf(CompletionLengthError);
+    try {
+      await client.chatCompletion("system", "user");
+    } catch (error) {
+      expect(isCompletionLengthError(error)).toBe(false);
+      expect((error as Error).message).toBe(stopReason);
+    }
+    expect(isCompletionLengthError(new Error(lengthReason))).toBe(false);
+    expect(isCompletionLengthError(undefined)).toBe(false);
   });
 
   it("confines local agents to the supplied completion evidence", () => {

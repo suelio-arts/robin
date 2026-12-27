@@ -1,12 +1,13 @@
 import * as core from "@actions/core";
 import type { LLMClient, ReasoningEffort } from "./llm-client";
+import { isCompletionLengthError } from "./llm-client";
 import { SubscriptionLimitError } from "./subscription-limit";
 import { type CouncilSeat, onCouncilSeat } from "./council";
 import type { ChatSeat, PrimarySeat } from "./primary-seat";
 import type { GitUtils } from "./git-utils";
 import { ReviewFinding, ReviewParser, StructuredReview } from "./review-parser";
 import { shouldRetryStructuredReview } from "./review-retry";
-import { chunkDiffByFile, splitDiffIntoFiles } from "./diff-filter";
+import { chunkDiffByFile, splitDiffIntoFiles, splitPieceDiff } from "./diff-filter";
 import { annotateDiffWithLineNumbers } from "./diff-annotate";
 import { MAX_REVIEW_ROUNDS, PRECISION_INSTRUCTIONS, getReviewPrompt, getRoundScopeInstructions } from "./prompts/review-prompts";
 import { buildFileContext } from "./review-context";
@@ -27,6 +28,24 @@ import {
  * See the measured concurrency sweep in the phase-1 speed handoff (2026-11-14).
  */
 export const PIECE_CONCURRENCY = 8;
+
+/** Bound recursive overflow splitting so an indivisible prompt cannot loop forever. */
+export const MAX_OVERFLOW_SPLIT_DEPTH = 6;
+
+function mergeStructuredReviews(reviews: StructuredReview[], fallbackSummary?: string): StructuredReview {
+  const candidates = buildPrecisionCandidates(reviews);
+  const summaries = reviews.map(({summary}) => summary).filter((value) => value && value.trim());
+  const merged: StructuredReview = {
+    summary: summaries.length > 0 ? summaries.join("\n") : (fallbackSummary ?? ""),
+    high: [],
+    medium: [],
+    low: [],
+    suggestions: [],
+    rawResponse: reviews.map(({rawResponse}) => rawResponse).filter(Boolean).join("\n"),
+  };
+  for (const {severity, finding} of candidates) merged[severity].push(finding);
+  return merged;
+}
 
 export interface ReviewJevOptions {
   client: JevClient;
@@ -157,10 +176,12 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
   const preloadedPrior = reviewRound >= 2
     ? await timings.time("prior-findings", input.loadPriorFindings)
     : undefined;
-  // On round 1, prior findings and contract evidence need no piece results, so they load while pieces run.
-  const [reviews, loadedPrior, contractEvidence] = await Promise.all([
-    mapPool(pieces, input.pieceConcurrency, async (piece, index) => {
-      const number = index + 1;
+  const reviewOnePiece = async (
+    piece: string,
+    number: number,
+    depth: number
+  ): Promise<{review: StructuredReview; evidenceRequests: number; followedUp: boolean}> => {
+    try {
       if (jev?.mode === "full") {
         const triage = await timings.time("jev-triage", () => triagePieceWithJev(jev.client, piece, "balanced"), number);
         core.info(
@@ -172,25 +193,49 @@ export async function runReviewCore(input: ReviewCoreInput): Promise<ReviewCoreR
           return {review: emptyReview, evidenceRequests: 0, followedUp: false};
         }
         if (triage.passes === 1) {
-          jevCounts.singlePassPieces += 1;
           const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
           const review = await timings.time("discovery", () => discoverSinglePass(
             llm, piece, context, reviewInstructions, jsonResponseMode, triage.effort === "low" ? "low" : undefined,
             reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection
           ), number);
+          jevCounts.singlePassPieces += 1;
           core.info(timings.pieceLine(number, pieces.length));
           return {review, evidenceRequests: 0, followedUp: false};
         }
-        jevCounts.fullPieces += 1;
       }
       core.info(`Reviewing chunk ${number}/${pieces.length}...`);
       const context = await timings.time("context", () => buildFileContext(git, owner, repo, piece, baseRef, headRef), number);
       const result = await discoverPiece(llm, piece, context, reviewInstructions, jsonResponseMode,
         (requests) => timings.time("evidence", () => executeEvidenceRequests(git, owner, repo, headRef, requests), number),
         reviewBudget, timings, number, council, reviewRound, hasUnresolvedShowstopper, preloadedPrior, incrementalSection);
+      if (jev?.mode === "full") jevCounts.fullPieces += 1;
       core.info(timings.pieceLine(number, pieces.length));
       return result;
-    }),
+    } catch (error) {
+      if (isCompletionLengthError(error) && depth < MAX_OVERFLOW_SPLIT_DEPTH) {
+        const split = splitPieceDiff(piece);
+        if (split) {
+          core.warning(
+            `Chunk ${number}/${pieces.length} hit the completion token limit; splitting it into two halves (split depth ${depth + 1}/${MAX_OVERFLOW_SPLIT_DEPTH}).`
+          );
+          const [left, right] = await Promise.all([
+            reviewOnePiece(split[0], number, depth + 1),
+            reviewOnePiece(split[1], number, depth + 1),
+          ]);
+          return {
+            review: mergeStructuredReviews([left.review, right.review]),
+            evidenceRequests: left.evidenceRequests + right.evidenceRequests,
+            followedUp: left.followedUp || right.followedUp,
+          };
+        }
+      }
+      throw error;
+    }
+  };
+  // On round 1, prior findings and contract evidence need no piece results, so they load while pieces run.
+  const [reviews, loadedPrior, contractEvidence] = await Promise.all([
+    mapPool(pieces, input.pieceConcurrency, async (piece, index) =>
+      reviewOnePiece(piece, index + 1, 0)),
     preloadedPrior !== undefined ? Promise.resolve(preloadedPrior) : timings.time("prior-findings", input.loadPriorFindings),
     timings.time("contract-evidence", () => buildContractSearchEvidence(
       git, owner, repo, headRef, extractChangedContractQueries(reviewDiff), reviewedPaths,
@@ -405,14 +450,51 @@ async function runFinalGate(input: {
     if (hasPriorFindings) autoApproved = [];
     const roundScope = getRoundScopeInstructions(reviewRound, hasUnresolvedShowstopper);
     const precisionPrompt = [reviewInstructions, PRECISION_INSTRUCTIONS, roundScope].filter(Boolean).join("\n\n");
-    const precisionInput = [
+    const buildPrecisionInput = (cands: PrecisionCandidate[]) => [
       "CANDIDATES:",
-      JSON.stringify(gateCandidates),
+      JSON.stringify(cands),
       contractEvidence && `EXACT-HEAD REPOSITORY EVIDENCE:\n${wrapContractSearchEvidence(contractEvidence)}`,
       priorRobinFindings && `PRIOR ROBIN FINDINGS (keep only if still present):\n${priorRobinFindings}`,
       incrementalSection,
-      `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, gateCandidates.map(({finding}) => finding))}`,
+      `CANDIDATE DIFF EVIDENCE:\n${buildCandidateDiffEvidence(diff, cands.map(({finding}) => finding))}`,
     ].filter(Boolean).join("\n\n");
+    const precisionInput = buildPrecisionInput(gateCandidates);
+    const runFrontierGate = async (cands: PrecisionCandidate[], depth = 0): Promise<StructuredReview> => {
+      const inputText = depth === 0 ? precisionInput : buildPrecisionInput(cands);
+      try {
+        let verdict = await llm.chatCompletion(precisionPrompt, inputText, true);
+        try {
+          return selectApprovedCandidates(cands, verdict.content, summary);
+        } catch {
+          try {
+            verdict = await llm.chatCompletion(
+              `${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, inputText, true
+            );
+            return selectApprovedCandidates(cands, verdict.content, summary);
+          } catch (error) {
+            if (error instanceof SubscriptionLimitError) throw error;
+            if (isCompletionLengthError(error)) throw error;
+            core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
+            return retainAllCandidates(cands, summary, verdict.content);
+          }
+        }
+      } catch (error) {
+        if (isCompletionLengthError(error) && cands.length > 1 && depth < MAX_OVERFLOW_SPLIT_DEPTH) {
+          const mid = Math.ceil(cands.length / 2);
+          const left = cands.slice(0, mid);
+          const right = cands.slice(mid);
+          core.warning(
+            `Precision gate hit the completion token limit with ${cands.length} candidates; splitting into ${left.length} and ${right.length}.`
+          );
+          const [leftReview, rightReview] = await Promise.all([
+            runFrontierGate(left, depth + 1),
+            runFrontierGate(right, depth + 1),
+          ]);
+          return mergeStructuredReviews([leftReview, rightReview], summary);
+        }
+        throw error;
+      }
+    };
     const councilVote = council && (async () => {
       try {
         const vote = await onCouncilSeat(council, (seat) => seat.chatCompletion(precisionPrompt, precisionInput, true));
@@ -423,22 +505,10 @@ async function runFinalGate(input: {
         return undefined;
       }
     })();
-    const [firstVerdict, vote] = await Promise.all([
-      llm.chatCompletion(precisionPrompt, precisionInput, true), councilVote,
+    const [gateReview, vote] = await Promise.all([
+      runFrontierGate(gateCandidates), councilVote,
     ]);
-    let verdict = firstVerdict;
-    try {
-      frontierReview = selectApprovedCandidates(gateCandidates, verdict.content, summary);
-    } catch {
-      try {
-        verdict = await llm.chatCompletion(`${precisionPrompt}\n\nYour prior response was invalid. Return only the required JSON object.`, precisionInput, true);
-        frontierReview = selectApprovedCandidates(gateCandidates, verdict.content, summary);
-      } catch (error) {
-        if (error instanceof SubscriptionLimitError) throw error;
-        core.warning(`Precision gate failed twice; retaining every candidate: ${error}`);
-        frontierReview = retainAllCandidates(gateCandidates, summary, verdict.content);
-      }
-    }
+    frontierReview = gateReview;
     if (council && vote) {
       const merged = mergeCouncilVerdicts(frontierReview, vote);
       frontierReview = merged.review;
